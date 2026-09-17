@@ -17,9 +17,7 @@ var (
 	_ GATTCCharacteristic = (*DeviceCharacteristic)(nil)
 )
 
-var (
-	errDupNotif = errors.New("unclosed notifications")
-)
+var errDupNotif = errors.New("unclosed notifications")
 
 // UUIDWrapper is a type alias for UUID so we ensure no conflicts with
 // struct method of the same name.
@@ -150,9 +148,16 @@ func (d Device) DiscoverServices(uuids []UUID) ([]DeviceService, error) {
 type DeviceCharacteristic struct {
 	uuidWrapper
 	adapter                      *Adapter
+	permissions                  CharacteristicPermissions
 	characteristic               dbus.BusObject
 	property                     chan *dbus.Signal // channel where notifications are reported
 	propertiesChangedMatchOption dbus.MatchOption  // the same value must be passed to RemoveMatchSignal
+}
+
+// Permissions returns the permissions of this characteristic on the remote
+// device. See Bluetooth Core Specification 6.0, Vol 3, Part G, Table 3.5.
+func (c DeviceCharacteristic) Permissions() CharacteristicPermissions {
+	return c.permissions
 }
 
 // UUID returns the UUID for this DeviceCharacteristic.
@@ -198,9 +203,11 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 			continue
 		}
 		cuuid, _ := ParseUUID(properties["UUID"].Value().(string))
+		flags, _ := properties["Flags"].Value().([]string)
 		char := DeviceCharacteristic{
 			uuidWrapper:    cuuid,
 			adapter:        s.adapter,
+			permissions:    bluezFlags(flags),
 			characteristic: s.adapter.bus.Object("org.bluez", dbus.ObjectPath(objectPath)),
 		}
 
@@ -348,7 +355,7 @@ func (c *DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) er
 		if stopNotifyErr == nil {
 			return removeSignalErr
 		}
-		return stopNotifyErr		
+		return stopNotifyErr
 	}
 }
 
@@ -378,4 +385,40 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 // Not yet implemented on this platform; use Read.
 func (c DeviceCharacteristic) ReadWithContext(ctx context.Context, data []byte) (n int, err error) {
 	return 0, errNotYetImplmented
+}
+
+// bluezCharFlags lists the BlueZ characteristic flags in permission bit order.
+// See BlueZ doc/org.bluez.GattCharacteristic.rst, the Flags property.
+var bluezCharFlags = [...]string{
+	"broadcast",
+	"read",
+	"write-without-response",
+	"write",
+	"notify",
+	"indicate",
+}
+
+// bluezFlags changes BlueZ characteristic flags to permissions. BlueZ names the
+// bits of the properties byte. See BlueZ src/gatt-client.c.
+func bluezFlags(flags []string) (p CharacteristicPermissions) {
+	for _, f := range flags {
+		for i, name := range bluezCharFlags {
+			if f == name {
+				p |= CharacteristicPermissions(1) << i
+			}
+		}
+	}
+
+	return p
+}
+
+// bluezFlagNames changes permissions to BlueZ characteristic flags.
+func bluezFlagNames(p CharacteristicPermissions) (flags []string) {
+	for i, name := range bluezCharFlags {
+		if p&(CharacteristicPermissions(1)<<i) != 0 {
+			flags = append(flags, name)
+		}
+	}
+
+	return flags
 }
