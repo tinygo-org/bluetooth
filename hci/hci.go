@@ -145,10 +145,17 @@ type Disconnection struct {
 // MaxConnections is the number of connections the host tracks at once.
 const MaxConnections = 4
 
+// MaxRxPayload is the largest L2CAP payload the host reassembles from ACL
+// fragments. It covers MaximumMTU for ATT and an MPS of up to 256 for a
+// credit based channel.
+const MaxRxPayload = 256
+
 // aclConn is the ACL state of one connection.
 type aclConn struct {
 	handle  uint16
 	pending uint16
+	rxLen   int
+	rx      [4 + MaxRxPayload]byte
 }
 
 type HCI struct {
@@ -922,63 +929,107 @@ func (h *HCI) write(buf []byte) (int, error) {
 	return h.transport.Write(buf)
 }
 
-type aclDataHeader struct {
-	handle uint16
-	dlen   uint16
-	len    uint16
-	cid    uint16
+// handleACLData reassembles L2CAP PDUs from ACL fragments. A start fragment
+// carries the L2CAP length and continuations append to it. See Core v5.4 Vol 4
+// Part E section 5.4.2 and Vol 3 Part A section 7.2.
+func (h *HCI) handleACLData(buf []byte) error {
+	if len(buf) < 4 {
+		return ErrInvalidPacket
+	}
+
+	hdr := binary.LittleEndian.Uint16(buf[0:])
+	handle := hdr & 0x0fff
+	dlen := int(binary.LittleEndian.Uint16(buf[2:]))
+	if 4+dlen > len(buf) {
+		if debug {
+			println("invalid acl payload length", dlen, len(buf))
+		}
+		return ErrInvalidPacket
+	}
+	data := buf[4 : 4+dlen]
+
+	c := h.findConn(handle)
+
+	if hdr&0x3000 == aclContinuing {
+		if c == nil || c.rxLen == 0 {
+			if debug {
+				println("acl continuation without a start", handle)
+			}
+			return ErrInvalidPacket
+		}
+		if c.rxLen+len(data) > len(c.rx) {
+			c.rxLen = 0
+			return ErrInvalidPacket
+		}
+
+		c.rxLen += copy(c.rx[c.rxLen:], data)
+
+		return h.rxComplete(c)
+	}
+
+	// A start fragment drops any partial PDU before it.
+	if c != nil {
+		c.rxLen = 0
+	}
+
+	if len(data) >= 4 {
+		n := 4 + int(binary.LittleEndian.Uint16(data[0:]))
+		switch {
+		case len(data) == n:
+			return h.handleL2CAP(handle, data)
+		case len(data) > n:
+			return ErrInvalidPacket
+		}
+	}
+
+	if c == nil || len(data) > len(c.rx) {
+		return ErrInvalidPacket
+	}
+
+	c.rxLen = copy(c.rx[:], data)
+
+	return h.rxComplete(c)
 }
 
-func (h *HCI) handleACLData(buf []byte) error {
-	// The ACL header is 4 bytes, followed by a 4 byte L2CAP header.
-	if len(buf) < 8 {
-		return ErrInvalidPacket
+// rxComplete hands the PDU of a connection up once all of it has arrived.
+func (h *HCI) rxComplete(c *aclConn) error {
+	if c.rxLen < 4 {
+		return nil
 	}
 
-	aclHdr := aclDataHeader{
-		handle: binary.LittleEndian.Uint16(buf[0:]),
-		dlen:   binary.LittleEndian.Uint16(buf[2:]),
-		len:    binary.LittleEndian.Uint16(buf[4:]),
-		cid:    binary.LittleEndian.Uint16(buf[6:]),
-	}
-
-	aclFlags := (aclHdr.handle & 0xf000) >> 12
-	if aclHdr.dlen < 4 || aclHdr.dlen-4 != aclHdr.len {
-		return errors.New("fragmented packet")
-	}
-
-	// The L2CAP length comes off the wire, so check the payload is really
-	// present rather than trusting it. Computed as an int, since the uint16
-	// arithmetic would wrap around.
-	end := 8 + int(aclHdr.len)
-	if end > len(buf) {
+	n := 4 + int(binary.LittleEndian.Uint16(c.rx[0:]))
+	switch {
+	case n > len(c.rx), c.rxLen > n:
 		if debug {
-			println("invalid acl payload length", aclHdr.len, len(buf))
+			println("acl reassembly overflow", c.handle, n, c.rxLen)
 		}
+		c.rxLen = 0
 		return ErrInvalidPacket
+	case c.rxLen < n:
+		return nil
 	}
 
-	switch aclHdr.cid {
+	c.rxLen = 0
+
+	return h.handleL2CAP(c.handle, c.rx[:n])
+}
+
+// handleL2CAP routes a whole L2CAP PDU, header included, by its channel.
+func (h *HCI) handleL2CAP(handle uint16, pdu []byte) error {
+	cid := binary.LittleEndian.Uint16(pdu[2:])
+
+	switch cid {
 	case CIDATT:
-		if aclFlags == 0x01 {
-			// TODO: use buffered packet
-			if debug {
-				println("WARNING: att.handleACLData needs buffered packet")
-			}
-			return h.att.handleData(aclHdr.handle&0x0fff, buf[8:end])
-		} else {
-			return h.att.handleData(aclHdr.handle&0x0fff, buf[8:end])
-		}
+		return h.att.handleData(handle, pdu[4:])
 	case CIDSignaling:
 		if debug {
-			println("signaling cid", aclHdr.cid, hex.EncodeToString(buf))
+			println("signaling cid", cid, hex.EncodeToString(pdu))
 		}
 
-		return h.l2cap.handleData(aclHdr.handle&0x0fff, buf[8:end])
-
+		return h.l2cap.handleData(handle, pdu[4:])
 	default:
 		if debug {
-			println("unknown acl data cid", aclHdr.cid)
+			println("unknown acl data cid", cid)
 		}
 	}
 
