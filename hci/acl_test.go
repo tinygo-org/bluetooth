@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+
+	"tinygo.org/x/bluetooth/ble"
 )
 
 // aclFragment is one ACL packet with the given packet boundary flags and
@@ -246,4 +248,209 @@ func TestConnectionTableIsBounded(t *testing.T) {
 	if s.HCI.numConns != MaxConnections {
 		t.Errorf("numConns = %d; want %d", s.HCI.numConns, MaxConnections)
 	}
+}
+
+// aclStart is the controller to host start flag for an LE ACL fragment.
+const aclStart = 0x2000
+
+// reassemblyStack returns a stack with one connection tracked by HCI and ATT.
+func reassemblyStack(t *testing.T, rx ...[]byte) (*Stack, *fakeTransport) {
+	t.Helper()
+
+	s, f := newTestATT(t, rx...)
+	s.HCI.addConn(testConnHandle)
+
+	return s, f
+}
+
+func TestReassemblyOfAFragmentedPDU(t *testing.T) {
+	// An MTU request split in two, with the L2CAP header in the first part.
+	pdu := l2capPDU(CIDATT, []byte{OpMTUReq, 0x40, 0x00})
+	s, f := reassemblyStack(t,
+		aclFragment(testConnHandle, aclStart, pdu[:5]),
+		aclFragment(testConnHandle, aclContinuing, pdu[5:]),
+	)
+
+	for i := 0; i < 2; i++ {
+		if err := s.HCI.Poll(); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+	}
+	if got := sentPDU(t, f, 0); got[0] != OpMTUResponse {
+		t.Errorf("response opcode = %#x; want OpMTUResponse", got[0])
+	}
+}
+
+func TestReassemblyWithTheHeaderSplit(t *testing.T) {
+	// Even the 4 byte L2CAP header can span fragments.
+	pdu := l2capPDU(CIDATT, []byte{OpMTUReq, 0x40, 0x00})
+	s, f := reassemblyStack(t)
+
+	frags := [][]byte{
+		aclFragment(testConnHandle, aclStart, pdu[:2]),
+		aclFragment(testConnHandle, aclContinuing, pdu[2:3]),
+		aclFragment(testConnHandle, aclContinuing, pdu[3:]),
+	}
+	for _, frag := range frags {
+		if err := s.HCI.handleACLData(frag[1:]); err != nil {
+			t.Fatalf("handleACLData: %v", err)
+		}
+	}
+	if got := sentPDU(t, f, 0); got[0] != OpMTUResponse {
+		t.Errorf("response opcode = %#x; want OpMTUResponse", got[0])
+	}
+}
+
+func TestReassemblyOfALargePDU(t *testing.T) {
+	// A write request of MaximumMTU bytes in 27 byte fragments reaches ATT
+	// whole.
+	var got []byte
+	s, _ := reassemblyStack(t)
+	valueHandle := addTestCharacteristic(s, CharacteristicHandler{
+		WriteValue: func(data []byte) (int, error) {
+			got = append([]byte{}, data...)
+			return len(data), nil
+		},
+	})
+
+	value := testData(MaximumMTU - 3)
+	att := append([]byte{OpWriteReq, byte(valueHandle), byte(valueHandle >> 8)}, value...)
+	pdu := l2capPDU(CIDATT, att)
+
+	flags := uint16(aclStart)
+	for pos := 0; pos < len(pdu); pos += 27 {
+		frag := aclFragment(testConnHandle, flags, pdu[pos:min(pos+27, len(pdu))])
+		if err := s.HCI.handleACLData(frag[1:]); err != nil {
+			t.Fatalf("handleACLData at %d: %v", pos, err)
+		}
+		flags = aclContinuing
+	}
+
+	if !bytes.Equal(got, value) {
+		t.Errorf("written value has %d bytes; want %d", len(got), len(value))
+	}
+}
+
+func TestReassemblyBadSequences(t *testing.T) {
+	pdu := l2capPDU(CIDATT, []byte{OpMTUReq, 0x40, 0x00})
+
+	t.Run("continuation without a start is dropped", func(t *testing.T) {
+		s, f := reassemblyStack(t)
+
+		frag := aclFragment(testConnHandle, aclContinuing, pdu[3:])
+		if err := s.HCI.handleACLData(frag[1:]); err != ErrInvalidPacket {
+			t.Errorf("handleACLData = %v; want ErrInvalidPacket", err)
+		}
+		if len(f.tx) != 0 {
+			t.Error("a stray continuation produced a response")
+		}
+	})
+
+	t.Run("a new start drops the partial PDU", func(t *testing.T) {
+		s, f := reassemblyStack(t)
+
+		first := aclFragment(testConnHandle, aclStart, pdu[:5])
+		whole := aclFragment(testConnHandle, aclStart, pdu)
+		tail := aclFragment(testConnHandle, aclContinuing, pdu[5:])
+
+		for _, frag := range [][]byte{first, whole} {
+			if err := s.HCI.handleACLData(frag[1:]); err != nil {
+				t.Fatalf("handleACLData: %v", err)
+			}
+		}
+		if len(f.tx) != 1 {
+			t.Fatalf("wrote %d responses; want 1 for the whole PDU", len(f.tx))
+		}
+
+		// The tail of the dropped PDU now has no start.
+		if err := s.HCI.handleACLData(tail[1:]); err != ErrInvalidPacket {
+			t.Errorf("handleACLData = %v; want ErrInvalidPacket", err)
+		}
+		if len(f.tx) != 1 {
+			t.Error("the tail of a dropped PDU produced a response")
+		}
+	})
+
+	t.Run("data past the L2CAP length drops the PDU", func(t *testing.T) {
+		s, f := reassemblyStack(t)
+
+		first := aclFragment(testConnHandle, aclStart, pdu[:5])
+		long := aclFragment(testConnHandle, aclContinuing, append(append([]byte{}, pdu[5:]...), 0xaa))
+
+		if err := s.HCI.handleACLData(first[1:]); err != nil {
+			t.Fatalf("handleACLData: %v", err)
+		}
+		if err := s.HCI.handleACLData(long[1:]); err != ErrInvalidPacket {
+			t.Errorf("handleACLData = %v; want ErrInvalidPacket", err)
+		}
+		if len(f.tx) != 0 || s.HCI.findConn(testConnHandle).rxLen != 0 {
+			t.Error("an overlong PDU was not dropped")
+		}
+	})
+
+	t.Run("a PDU larger than the buffer is dropped", func(t *testing.T) {
+		s, _ := reassemblyStack(t)
+
+		big := make([]byte, 20)
+		binary.LittleEndian.PutUint16(big[0:], MaxRxPayload+1)
+		binary.LittleEndian.PutUint16(big[2:], CIDATT)
+
+		frag := aclFragment(testConnHandle, aclStart, big)
+		if err := s.HCI.handleACLData(frag[1:]); err != ErrInvalidPacket {
+			t.Errorf("handleACLData = %v; want ErrInvalidPacket", err)
+		}
+		if s.HCI.findConn(testConnHandle).rxLen != 0 {
+			t.Error("an oversized PDU was kept")
+		}
+	})
+
+	t.Run("a fragment for an unknown connection is dropped", func(t *testing.T) {
+		s, _ := newTestATT(t)
+
+		frag := aclFragment(testConnHandle, aclStart, pdu[:5])
+		if err := s.HCI.handleACLData(frag[1:]); err != ErrInvalidPacket {
+			t.Errorf("handleACLData = %v; want ErrInvalidPacket", err)
+		}
+	})
+
+	t.Run("fragments of two connections do not mix", func(t *testing.T) {
+		s, f := reassemblyStack(t)
+		const other = testConnHandle + 1
+		s.HCI.addConn(other)
+		if err := s.ATT.addConnection(other); err != nil {
+			t.Fatal(err)
+		}
+
+		frags := [][]byte{
+			aclFragment(testConnHandle, aclStart, pdu[:5]),
+			aclFragment(other, aclStart, pdu[:5]),
+			aclFragment(other, aclContinuing, pdu[5:]),
+			aclFragment(testConnHandle, aclContinuing, pdu[5:]),
+		}
+		for _, frag := range frags {
+			if err := s.HCI.handleACLData(frag[1:]); err != nil {
+				t.Fatalf("handleACLData: %v", err)
+			}
+		}
+		if len(f.tx) != 2 {
+			t.Fatalf("wrote %d responses; want 2", len(f.tx))
+		}
+		if h := binary.LittleEndian.Uint16(f.tx[0][1:]) & 0x0fff; h != other {
+			t.Errorf("first response on handle %#x; want %#x", h, other)
+		}
+	})
+}
+
+// addTestCharacteristic adds a service with one characteristic and returns
+// the value handle.
+func addTestCharacteristic(s *Stack, handler CharacteristicHandler) uint16 {
+	svc := s.ATT.AddLocalAttribute(AttributeTypeService, 0,
+		UUIDPrimaryService.UUID(), 0, nil)
+	chr := s.ATT.AddLocalAttribute(AttributeTypeCharacteristic, svc,
+		UUIDCharacteristic.UUID(), 0, nil)
+	val := s.ATT.AddLocalAttribute(AttributeTypeCharacteristicValue, chr,
+		ble.New16BitUUID(0x2a19), 0, nil)
+	s.ATT.AddLocalCharacteristic(chr, 0x02, val, ble.New16BitUUID(0x2a19), handler)
+
+	return val
 }
