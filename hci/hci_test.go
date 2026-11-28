@@ -781,3 +781,31 @@ func TestNoPacketPanicsThroughPoll(t *testing.T) {
 		}
 	}
 }
+
+func TestDataLengthChange(t *testing.T) {
+	s := newTestStack(&fakeTransport{})
+	s.HCI.addConn(0x0040)
+
+	if dl, _ := s.HCI.DataLength(0x0040); dl.MaxTxOctets != 27 || dl.MaxRxTime != 328 {
+		t.Errorf("initial DataLength = %+v; want 27 octets and 328 us", dl)
+	}
+
+	// handle, max tx octets, max tx time, max rx octets, max rx time
+	pkt := leEvent(LEMetaDataLengthChange, 0x40, 0x00, 0xfb, 0x00, 0x48, 0x08, 0xfb, 0x00, 0x48, 0x08)
+	if err := s.HCI.handleEventData(pkt[1:]); err != nil {
+		t.Fatalf("handleEventData: %v", err)
+	}
+
+	want := DataLength{MaxTxOctets: 251, MaxTxTime: 2120, MaxRxOctets: 251, MaxRxTime: 2120}
+	if dl, ok := s.HCI.DataLength(0x0040); !ok || dl != want {
+		t.Errorf("DataLength = %+v, %v; want %+v", dl, ok, want)
+	}
+	if _, ok := s.HCI.DataLength(0x0041); ok {
+		t.Error("DataLength of an unknown connection reported ok")
+	}
+
+	short := leEvent(LEMetaDataLengthChange, 0x40, 0x00, 0xfb, 0x00)
+	if err := s.HCI.handleEventData(short[1:]); err != ErrInvalidPacket {
+		t.Errorf("handleEventData on a short event = %v; want ErrInvalidPacket", err)
+	}
+}

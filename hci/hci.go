@@ -47,6 +47,7 @@ const (
 	OCFLECancelConn               = 0x000e
 	OCFLEConnUpdate               = 0x0013
 	OCFLEParamRequestReply        = 0x0020
+	OCFLESetDataLength            = 0x0022
 
 	leCommandEncrypt                  = 0x0017
 	leCommandRandom                   = 0x0018
@@ -117,6 +118,8 @@ var (
 	ErrInvalidPacket = errors.New("bluetooth: HCI invalid packet")
 	ErrHardware      = errors.New("bluetooth: HCI hardware error")
 	ErrDisconnected  = errors.New("bluetooth: HCI connection closed")
+	ErrCommandFailed = errors.New("bluetooth: HCI command failed")
+	ErrInvalidParam  = errors.New("bluetooth: HCI invalid parameter")
 )
 
 // AdvertisementReport is one LE Advertising Report. The advertisement data is
@@ -169,12 +172,31 @@ const MaxConnections = 4
 // credit based channel.
 const MaxRxPayload = 256
 
+// DataLength is the largest link layer payload and transmit time in each
+// direction of a connection.
+type DataLength struct {
+	MaxTxOctets uint16
+	MaxTxTime   uint16
+	MaxRxOctets uint16
+	MaxRxTime   uint16
+}
+
+// The data length limits. See Core v5.4 Vol 4 Part E section 7.8.33 and Vol 6
+// Part B section 4.5.10.
+const (
+	minDataLengthOctets = 0x001b
+	maxDataLengthOctets = 0x00fb
+	minDataLengthTime   = 0x0148
+	maxDataLengthTime   = 0x4290
+)
+
 // aclConn is the ACL state of one connection.
 type aclConn struct {
-	handle  uint16
-	pending uint16
-	rxLen   int
-	rx      [4 + MaxRxPayload]byte
+	handle     uint16
+	pending    uint16
+	dataLength DataLength
+	rxLen      int
+	rx         [4 + MaxRxPayload]byte
 }
 
 type HCI struct {
@@ -673,6 +695,12 @@ func (h *HCI) addConn(handle uint16) bool {
 	c := &h.conns[h.numConns]
 	c.handle = handle
 	c.pending = 0
+	c.dataLength = DataLength{
+		MaxTxOctets: minDataLengthOctets,
+		MaxTxTime:   minDataLengthTime,
+		MaxRxOctets: minDataLengthOctets,
+		MaxRxTime:   minDataLengthTime,
+	}
 	c.rxLen = 0
 	h.numConns++
 
@@ -700,6 +728,19 @@ func (h *HCI) removeConn(handle uint16) {
 	h.conns[h.numConns].rxLen = 0
 }
 
+// DataLength returns the data length of a connection, as last reported by a
+// Data Length Change event. It returns false for an unknown connection.
+func (h *HCI) DataLength(handle uint16) (DataLength, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if c := h.findConn(handle); c != nil {
+		return c.dataLength, true
+	}
+
+	return DataLength{}, false
+}
+
 // PendingPackets returns the number of ACL packets sent on a connection that
 // the controller has not yet completed.
 func (h *HCI) PendingPackets(handle uint16) uint16 {
@@ -714,18 +755,18 @@ func (h *HCI) PendingPackets(handle uint16) uint16 {
 }
 
 func (h *HCI) ReadBdAddr() error {
-	if err := h.SendCommand(OGFInfoParam<<OGFCommandPos | OCFReadBDAddr); err != nil {
-		return err
-	}
-
 	// The return parameter is the six byte address, least significant byte
 	// first, which is the order that MAC uses.
-	resp := h.CommandResponse()
-	if len(resp) < 6 {
+	var resp [6]byte
+	_, n, err := h.sendCommand(OGFInfoParam<<OGFCommandPos|OCFReadBDAddr, nil, resp[:])
+	if err != nil {
+		return err
+	}
+	if n < len(resp) {
 		return ErrInvalidPacket
 	}
 
-	copy(h.address.MAC[:], resp[:6])
+	copy(h.address.MAC[:], resp[:])
 
 	return nil
 }
@@ -758,13 +799,13 @@ func (h *HCI) SetLEEventMask(eventMask uint64) error {
 // the buffers that Read Buffer Size reports. See Core v5.4 Vol 4 Part E
 // section 7.8.2.
 func (h *HCI) ReadLEBufferSize() error {
-	if err := h.SendCommand(OGFLECtrl<<OGFCommandPos | OCFLEReadBufferSize); err != nil {
+	// The return parameters are the packet length and the number of packets.
+	var resp [7]byte
+	_, n, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLEReadBufferSize, nil, resp[:])
+	if err != nil {
 		return err
 	}
-
-	// The return parameters are the packet length and the number of packets.
-	resp := h.CommandResponse()
-	if len(resp) < 3 {
+	if n < 3 {
 		return ErrInvalidPacket
 	}
 
@@ -772,11 +813,11 @@ func (h *HCI) ReadLEBufferSize() error {
 	maxPkt := uint16(resp[2])
 
 	if pktLen == 0 || maxPkt == 0 {
-		if err := h.SendCommand(OGFInfoParam<<OGFCommandPos | OCFReadBufferSize); err != nil {
+		_, n, err := h.sendCommand(OGFInfoParam<<OGFCommandPos|OCFReadBufferSize, nil, resp[:])
+		if err != nil {
 			return err
 		}
-		resp = h.CommandResponse()
-		if len(resp) < 7 {
+		if n < 7 {
 			return ErrInvalidPacket
 		}
 
@@ -904,7 +945,15 @@ func (h *HCI) LECreateConn(interval, window uint16,
 	binary.LittleEndian.PutUint16(b[21:], minCeLength)
 	binary.LittleEndian.PutUint16(b[23:], maxCeLength)
 
-	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|OCFLECreateConn, b[:])
+	status, _, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLECreateConn, b[:], nil)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return ErrCommandFailed
+	}
+
+	return nil
 }
 
 func (h *HCI) LECancelConn() error {
@@ -924,6 +973,31 @@ func (h *HCI) LEConnUpdate(handle uint16, minInterval, maxInterval,
 	binary.LittleEndian.PutUint16(b[12:], 0x0006)
 
 	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|OCFLEConnUpdate, b[:])
+}
+
+// LESetDataLength suggests the largest link layer payload and transmit time
+// for a connection. The controller reports the outcome with a Data Length
+// Change event. See Core v5.4 Vol 4 Part E section 7.8.33.
+func (h *HCI) LESetDataLength(handle, txOctets, txTime uint16) error {
+	if txOctets < minDataLengthOctets || txOctets > maxDataLengthOctets ||
+		txTime < minDataLengthTime || txTime > maxDataLengthTime {
+		return ErrInvalidParam
+	}
+
+	var b [6]byte
+	binary.LittleEndian.PutUint16(b[0:], handle)
+	binary.LittleEndian.PutUint16(b[2:], txOctets)
+	binary.LittleEndian.PutUint16(b[4:], txTime)
+
+	status, _, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLESetDataLength, b[:], nil)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return ErrCommandFailed
+	}
+
+	return nil
 }
 
 func (h *HCI) Disconnect(handle uint16) error {
@@ -949,6 +1023,13 @@ func (h *HCI) SendCommand(opcode uint16) error {
 }
 
 func (h *HCI) SendCommandWithParams(opcode uint16, params []byte) error {
+	_, _, err := h.sendCommand(opcode, params, nil)
+	return err
+}
+
+// sendCommand sends a command and waits for it to complete. It copies the
+// result while it still owns the command, so a later command cannot change it.
+func (h *HCI) sendCommand(opcode uint16, params, resp []byte) (status uint8, n int, err error) {
 	if debug {
 		println("hci send command", opcode, hex.EncodeToString(params))
 	}
@@ -964,24 +1045,25 @@ func (h *HCI) SendCommandWithParams(opcode uint16, params []byte) error {
 	h.mu.Unlock()
 
 	if err := h.writeCommand(opcode, params); err != nil {
-		return err
+		return 0, 0, err
 	}
 
 	start := time.Now()
 	for {
 		h.mu.Lock()
-		done := h.cmdDone
-		h.mu.Unlock()
-		if done {
-			return nil
+		if h.cmdDone {
+			status, n = h.cmdCompleteStatus, copy(resp, h.cmdResponse)
+			h.mu.Unlock()
+			return status, n, nil
 		}
+		h.mu.Unlock()
 
 		if err := h.Poll(); err != nil {
-			return err
+			return 0, 0, err
 		}
 
 		if time.Since(start) > h.commandTimeout {
-			return ErrTimeout
+			return 0, 0, ErrTimeout
 		}
 	}
 }
@@ -1436,8 +1518,27 @@ func (h *HCI) handleEventData(buf []byte) error {
 
 		case LEMetaDataLengthChange:
 			if debug {
-				println("LEMetaDataLengthChange")
+				println("LEMetaDataLengthChange", hex.EncodeToString(buf))
 			}
+
+			// The handle and four lengths. See Core v5.4 Vol 4 Part E
+			// section 7.7.65.7.
+			if len(buf) < 13 {
+				return ErrInvalidPacket
+			}
+
+			handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+
+			h.mu.Lock()
+			if c := h.findConn(handle); c != nil {
+				c.dataLength = DataLength{
+					MaxTxOctets: binary.LittleEndian.Uint16(buf[5:]),
+					MaxTxTime:   binary.LittleEndian.Uint16(buf[7:]),
+					MaxRxOctets: binary.LittleEndian.Uint16(buf[9:]),
+					MaxRxTime:   binary.LittleEndian.Uint16(buf[11:]),
+				}
+			}
+			h.mu.Unlock()
 
 		default:
 			if debug {
