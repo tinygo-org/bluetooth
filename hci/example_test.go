@@ -29,7 +29,7 @@ func ExampleNewStack() {
 	if err := stack.HCI.SetEventMask(0x3FFFFFFFFFFFFFFF); err != nil {
 		return
 	}
-	if err := stack.HCI.SetLEEventMask(0x00000000000003FF); err != nil {
+	if err := stack.HCI.SetLEEventMask(hci.DefaultLEEventMask); err != nil {
 		return
 	}
 

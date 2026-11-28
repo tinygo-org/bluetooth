@@ -340,3 +340,15 @@ func TestLESetDataLength(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultLEEventMask(t *testing.T) {
+	opcode := OpCode(OGFLECtrl, 0x01)
+	s, f := answering(opcode)
+
+	if err := s.HCI.SetLEEventMask(DefaultLEEventMask); err != nil {
+		t.Fatalf("SetLEEventMask: %v", err)
+	}
+
+	// Subevents 0x01 to 0x0A, 0x0C, 0x0D and 0x14.
+	wantCommand(t, f, 0, opcode, 0xff, 0x1b, 0x08, 0, 0, 0, 0, 0)
+}

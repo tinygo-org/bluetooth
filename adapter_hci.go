@@ -78,7 +78,7 @@ func (a *Adapter) enable() error {
 		return err
 	}
 
-	if err := a.hci.SetLEEventMask(0x00000000000003FF); err != nil {
+	if err := a.hci.SetLEEventMask(hci.DefaultLEEventMask); err != nil {
 		return err
 	}
 

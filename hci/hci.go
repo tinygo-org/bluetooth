@@ -68,6 +68,9 @@ const (
 	LEMetaGenerateDHKeyComplete          = 0x09
 	LEMetaEnhancedConnectionComplete     = 0x0A
 	LEMetaDirectAdvertisingReport        = 0x0B
+	LEMetaPHYUpdateComplete              = 0x0C
+	LEMetaExtendedAdvertisingReport      = 0x0D
+	LEMetaChannelSelectionAlgorithm      = 0x14
 
 	PacketCommand         = 0x01
 	PacketACLData         = 0x02
@@ -787,6 +790,12 @@ func (h *HCI) SetEventMask(eventMask uint64) error {
 	binary.LittleEndian.PutUint64(b[:], eventMask)
 	return h.SendCommandWithParams(OGFHostCtl<<OGFCommandPos|OCFSetEventMask, b[:])
 }
+
+// DefaultLEEventMask enables LE subevents 0x01 to 0x0A, PHY Update Complete
+// (bit 11), Extended Advertising Report (bit 12) and Channel Selection
+// Algorithm (bit 19). Bit n enables subevent n+1. See Core v5.4 Vol 4 Part E
+// section 7.8.1.
+const DefaultLEEventMask = 0x3ff | 1<<11 | 1<<12 | 1<<19
 
 func (h *HCI) SetLEEventMask(eventMask uint64) error {
 	var b [8]byte
@@ -1514,6 +1523,15 @@ func (h *HCI) handleEventData(buf []byte) error {
 		case LEMetaGenerateDHKeyComplete:
 			if debug {
 				println("LEMetaGenerateDHKeyComplete")
+			}
+
+		case LEMetaPHYUpdateComplete, LEMetaExtendedAdvertisingReport, LEMetaChannelSelectionAlgorithm:
+			// Enabled by DefaultLEEventMask but not used yet. They go to the
+			// handler if there is one, and are not an error otherwise.
+			if h.leEventHandler != nil {
+				if _, err := h.leEventHandler(buf[2], buf[3:]); err != nil {
+					return err
+				}
 			}
 
 		case LEMetaDataLengthChange:
