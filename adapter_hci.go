@@ -3,7 +3,7 @@
 package bluetooth
 
 import (
-	"runtime"
+	"sync"
 	"time"
 
 	"tinygo.org/x/bluetooth/hci"
@@ -21,12 +21,42 @@ type hciAdapter struct {
 
 	connectHandler func(device Device, state ConnectionState)
 
+	// devicesMu guards connectedDevices. Take it after connectMu, never
+	// before.
+	devicesMu            sync.Mutex
 	connectedDevices     []Device
 	notificationsStarted bool
 	charWriteHandlers    []charWriteHandler
+
+	eventLoopStarted bool
+
+	// Connection callbacks run on their own goroutine, so that a callback can
+	// call Connect while the event loop goes on.
+	connCallbacks chan connCallback
+
+	// The pending Connect. connectMu guards it and the fields of each attempt.
+	connectMu      sync.Mutex
+	connectAttempt *connectAttempt
 }
 
-func (a *hciAdapter) enable() error {
+// connectAttempt is one call to Connect. The event loop registers the device
+// and hands it over. A zero device means the attempt failed.
+type connectAttempt struct {
+	address Address
+	done    bool
+	device  Device
+}
+
+type connCallback struct {
+	device Device
+	state  ConnectionState
+}
+
+// connCallbackQueueLen is the number of connection callbacks that can wait.
+// More are dropped, so that a slow callback cannot stop the event loop.
+const connCallbackQueueLen = 16
+
+func (a *Adapter) enable() error {
 	if err := a.hci.Start(); err != nil {
 		if debug {
 			println("error starting HCI:", err.Error())
@@ -52,7 +82,159 @@ func (a *hciAdapter) enable() error {
 		return err
 	}
 
-	return a.hci.ReadLEBufferSize()
+	if err := a.hci.ReadLEBufferSize(); err != nil {
+		return err
+	}
+
+	if !a.eventLoopStarted {
+		a.eventLoopStarted = true
+		a.connCallbacks = make(chan connCallback, connCallbackQueueLen)
+		go a.callbackLoop()
+		go a.eventLoop()
+	}
+
+	return nil
+}
+
+// eventLoop is the only goroutine that polls when nothing waits for the
+// controller. It hands connection events to Connect and the connect handler.
+func (a *Adapter) eventLoop() {
+	for {
+		if err := a.hci.Poll(); err != nil {
+			if debug {
+				println("error polling:", err.Error())
+			}
+		}
+
+		a.handleConnectionEvents()
+
+		time.Sleep(eventLoopDelay)
+	}
+}
+
+// eventLoopDelay is the pause between polls of the event loop.
+const eventLoopDelay = time.Millisecond
+
+func (a *Adapter) callbackLoop() {
+	for c := range a.connCallbacks {
+		if h := a.connectHandler; h != nil {
+			h(c.device, c.state)
+		}
+	}
+}
+
+// queueCallback never blocks. It drops the callback when the queue is full.
+func (a *Adapter) queueCallback(d Device, state ConnectionState) {
+	select {
+	case a.connCallbacks <- connCallback{d, state}:
+	default:
+		if debug {
+			println("connection callback queue full, dropping", d.handle)
+		}
+	}
+}
+
+func (a *Adapter) handleConnectionEvents() {
+	for {
+		ev, ok := a.hci.NextConnectionEvent()
+		if !ok {
+			return
+		}
+
+		if ev.Disconnected {
+			a.handleDisconnection(ev.Handle, ev.Reason)
+			continue
+		}
+
+		if d, ok := a.completeConnect(&ev.ConnectionComplete); ok {
+			if d.deviceInternal != nil {
+				a.queueCallback(d, ConnectionState{Connected: true})
+			}
+			continue
+		}
+
+		if ev.Status != 0 {
+			continue
+		}
+
+		if ev.Role == hciRoleCentral {
+			// Connect gave up on this one before it completed.
+			if debug {
+				println("disconnecting abandoned connection", ev.Handle)
+			}
+			a.hci.Disconnect(ev.Handle)
+			continue
+		}
+
+		d := a.newDevice(Address{
+			NewMACAddress(makeAddress(ev.Address), ev.AddressType == GAPAddressTypeRandomStatic),
+		}, ev.Handle)
+		a.addConnection(d)
+
+		a.queueCallback(d, ConnectionState{Connected: true})
+	}
+}
+
+func (a *Adapter) newDevice(address Address, handle uint16) Device {
+	return Device{
+		Address: address,
+		deviceInternal: &deviceInternal{
+			adapter:                   a,
+			handle:                    handle,
+			mtu:                       defaultMTU,
+			notificationRegistrations: make([]notificationRegistration, 0),
+		},
+	}
+}
+
+// hciRoleCentral is the role of a connection that this device initiated. See
+// Core v5.4 Vol 4 Part E section 7.7.65.1.
+const hciRoleCentral = 0x00
+
+// completeConnect hands a connection complete event to a pending Connect, and
+// reports whether it took it. It registers the device of a new connection, and
+// frees the slot so that the next Connect can start at once.
+func (a *Adapter) completeConnect(ev *hci.ConnectionComplete) (Device, bool) {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+
+	att := a.connectAttempt
+	if att == nil {
+		return Device{}, false
+	}
+
+	// Only a link that came up, even if it was dropped at once for a full
+	// table, carries a usable role and address.
+	up := ev.Status == 0 || ev.Status == hci.StatusConnectionLimitExceeded
+	if up && (ev.Role != hciRoleCentral || ev.Address != makeNINAAddress(att.address.MAC)) {
+		return Device{}, false
+	}
+
+	att.done = true
+	a.connectAttempt = nil
+	if ev.Status != 0 {
+		return Device{}, true
+	}
+
+	att.device = a.newDevice(att.address, ev.Handle)
+	a.addConnection(att.device)
+
+	return att.device, true
+}
+
+func (a *Adapter) handleDisconnection(handle uint16, reason uint8) {
+	d := a.findConnection(handle)
+	if d.deviceInternal == nil {
+		d = Device{
+			deviceInternal: &deviceInternal{
+				adapter: a,
+				handle:  handle,
+			},
+		}
+	}
+	a.removeConnection(d)
+
+	a.queueCallback(d, ConnectionState{Err: disconnectError(reason)})
 }
 
 func (a *hciAdapter) Address() (MACAddress, error) {
@@ -143,62 +325,48 @@ func (a *hciAdapter) startNotifications() {
 
 	a.notificationsStarted = true
 
-	// go routine to poll for HCI events for ATT notifications
+	// The event loop queues notifications. This goroutine calls the
+	// callbacks, so that a callback can wait for the controller.
 	go func() {
-		for {
-			if err := a.att.Poll(); err != nil {
-				// TODO: handle error
-				if debug {
-					println("error polling for notifications:", err.Error())
-				}
+		for not := range a.att.Notifications() {
+			if debug {
+				println("notification received", not.ConnectionHandle, not.Handle, not.Data)
 			}
 
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
-
-	// go routine to handle characteristic notifications
-	go func() {
-		for {
-			select {
-			case not := <-a.att.Notifications():
+			d := a.findConnection(not.ConnectionHandle)
+			if d.deviceInternal == nil {
 				if debug {
-					println("notification received", not.ConnectionHandle, not.Handle, not.Data)
+					println("no device found for handle", not.ConnectionHandle)
 				}
-
-				d := a.findConnection(not.ConnectionHandle)
-				if d.deviceInternal == nil {
-					if debug {
-						println("no device found for handle", not.ConnectionHandle)
-					}
-					continue
-				}
-
-				n := d.findNotificationRegistration(not.Handle)
-				if n == nil {
-					if debug {
-						println("no notification registered for handle", not.Handle)
-					}
-					continue
-				}
-
-				if n.callback != nil {
-					n.callback(not.Data)
-				}
-
-			default:
+				continue
 			}
 
-			runtime.Gosched()
+			n := d.findNotificationRegistration(not.Handle)
+			if n == nil {
+				if debug {
+					println("no notification registered for handle", not.Handle)
+				}
+				continue
+			}
+
+			if n.callback != nil {
+				n.callback(not.Data)
+			}
 		}
 	}()
 }
 
 func (a *hciAdapter) addConnection(d Device) {
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+
 	a.connectedDevices = append(a.connectedDevices, d)
 }
 
 func (a *hciAdapter) removeConnection(d Device) {
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+
 	for i := range a.connectedDevices {
 		if d.handle == a.connectedDevices[i].handle {
 			a.connectedDevices[i] = a.connectedDevices[len(a.connectedDevices)-1]
@@ -211,6 +379,9 @@ func (a *hciAdapter) removeConnection(d Device) {
 }
 
 func (a *hciAdapter) findConnection(handle uint16) Device {
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+
 	for _, d := range a.connectedDevices {
 		if d.handle == handle {
 			if debug {

@@ -258,7 +258,7 @@ func TestReadLEBufferSize(t *testing.T) {
 
 	t.Run("zero falls back to the shared buffers", func(t *testing.T) {
 		shared := OpCode(OGFInfoParam, OCFReadBufferSize)
-		f := &fakeTransport{rx: [][]byte{
+		f := &fakeTransport{replies: [][]byte{
 			commandComplete(opcode, 0, 0x00, 0x00, 0x00),
 			// ACL length, SCO length, ACL count, SCO count
 			commandComplete(shared, 0, 0x40, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00),

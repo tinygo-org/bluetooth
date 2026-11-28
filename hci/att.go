@@ -628,20 +628,16 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 
 	switch buf[0] {
 	case OpError:
+		// The error answers the pending request, which reports it. Poll may
+		// run on another goroutine, so it does not return it.
 		cd.errored = true
+		cd.responded = true
 		cd.lastErrorOpcode = buf[1]
 		cd.lastErrorHandle = binary.LittleEndian.Uint16(buf[2:])
 		cd.lastErrorCode = ble.AttributeProtocolError(buf[4])
 
 		if debug {
 			println("att.handleData: OpERROR", handle, cd.lastErrorOpcode, cd.lastErrorCode)
-		}
-
-		switch cd.lastErrorCode {
-		case ble.ErrAttNotFound:
-			return ErrATTAttributeNotFound
-		default:
-			return ErrATTOp
 		}
 
 	case OpMTUReq:
@@ -1226,6 +1222,12 @@ func (a *ATT) waitUntilResponse(handle uint16) error {
 		}
 
 		switch {
+		case cd.errored:
+			if cd.lastErrorCode == ble.ErrAttNotFound {
+				return ErrATTAttributeNotFound
+			}
+			return ErrATTOp
+
 		case cd.responded:
 			return nil
 
@@ -1238,15 +1240,9 @@ func (a *ATT) waitUntilResponse(handle uint16) error {
 	}
 }
 
+// Poll polls the HCI layer.
 func (a *ATT) Poll() error {
-	a.busy.Lock()
-	defer a.busy.Unlock()
-
-	if err := a.hci.Poll(); err != nil {
-		return err
-	}
-
-	return nil
+	return a.hci.Poll()
 }
 
 func (a *ATT) addConnection(handle uint16) error {

@@ -5,9 +5,12 @@
 // packets and is the only hardware dependent part, so a board provides one and
 // this package stays portable.
 //
-// Poll reads from the transport and dispatches one packet. Every call that
-// waits for a response from the controller polls until it arrives, so the
-// caller must not poll from more than one goroutine.
+// Poll reads from the transport and dispatches every complete packet. One
+// goroutine polls at a time, and a call that waits for the controller polls
+// as well, so an event loop and other goroutines can share the stack.
+// Connection events and advertising reports go to queues that the caller
+// reads with NextConnectionEvent and NextAdvertisement. A packet handler must
+// not wait for a command.
 //
 // SetEventHandler and SetLEEventHandler receive the events that this package
 // does not handle. A controller with vendor specific events uses them, and

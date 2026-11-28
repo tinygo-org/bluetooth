@@ -30,8 +30,8 @@ func TestPollBracketsTheRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if f.starts != 1 || f.ends != 1 {
-		t.Errorf("StartRead/EndRead called %d/%d times; want 1/1", f.starts, f.ends)
+	if f.starts == 0 || f.starts != f.ends {
+		t.Errorf("StartRead/EndRead called %d/%d times; want matching calls", f.starts, f.ends)
 	}
 }
 
@@ -39,9 +39,9 @@ func TestCommandComplete(t *testing.T) {
 	opcode := OpCode(OGFInfoParam, OCFReadBDAddr)
 	addr := []byte{1, 2, 3, 4, 5, 6}
 
-	s, _, err := pollOnce(t, commandComplete(opcode, 0, addr...))
-	if err != nil {
-		t.Fatalf("Poll: %v", err)
+	s, _ := answering(opcode, addr...)
+	if err := s.HCI.SendCommand(opcode); err != nil {
+		t.Fatalf("SendCommand: %v", err)
 	}
 	if s.HCI.CommandStatus() != 0 {
 		t.Errorf("CommandStatus = %d; want 0", s.HCI.CommandStatus())
@@ -155,13 +155,9 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasAdvertisement() {
-			t.Fatal("HasAdvertisement = false; want true")
-		}
-
-		rep, ok := s.HCI.Advertisement()
-		if !ok {
-			t.Fatal("Advertisement reported not ok")
+		var rep AdvertisementReport
+		if !s.HCI.NextAdvertisement(&rep) {
+			t.Fatal("NextAdvertisement = false; want true")
 		}
 		if rep.DataLen != 3 {
 			t.Errorf("DataLen = %d; want 3", rep.DataLen)
@@ -179,9 +175,8 @@ func TestAdvertisingReport(t *testing.T) {
 			t.Errorf("AddressType = %d; want 1", rep.AddressType)
 		}
 
-		s.HCI.ClearAdvertisement()
-		if s.HCI.HasAdvertisement() {
-			t.Error("HasAdvertisement after ClearAdvertisement = true; want false")
+		if s.HCI.NextAdvertisement(&rep) {
+			t.Error("NextAdvertisement on an empty queue = true; want false")
 		}
 	})
 
@@ -190,7 +185,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasAdvertisement() {
+		if s.HCI.advLen == 0 {
 			t.Error("a 31 byte report was rejected; want accepted")
 		}
 	})
@@ -200,7 +195,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != ErrInvalidPacket {
 			t.Errorf("handleEventData = %v; want ErrInvalidPacket", err)
 		}
-		if s.HCI.HasAdvertisement() {
+		if s.HCI.advLen != 0 {
 			t.Error("a rejected report was reported; want not reported")
 		}
 	})
@@ -212,7 +207,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != ErrInvalidPacket {
 			t.Errorf("handleEventData = %v; want ErrInvalidPacket", err)
 		}
-		if s.HCI.HasAdvertisement() {
+		if s.HCI.advLen != 0 {
 			t.Error("a rejected report was reported; want not reported")
 		}
 	})
@@ -233,7 +228,8 @@ func TestAdvertisingReport(t *testing.T) {
 			t.Fatalf("Poll: %v", err)
 		}
 
-		rep, _ := s.HCI.Advertisement()
+		var rep AdvertisementReport
+		s.HCI.NextAdvertisement(&rep)
 		if rep.RSSI != 0 {
 			t.Errorf("RSSI = %d; want 0 for a multi report event", rep.RSSI)
 		}
@@ -251,11 +247,10 @@ func TestConnectionComplete(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasConnection() {
-			t.Fatal("HasConnection = false; want true")
+		conn, ok := s.HCI.NextConnectionEvent()
+		if !ok {
+			t.Fatal("NextConnectionEvent = false; want true")
 		}
-
-		conn, _ := s.HCI.Connection()
 		if conn.Handle != 0x0040 {
 			t.Errorf("Handle = %#x; want 0x40", conn.Handle)
 		}
@@ -286,7 +281,7 @@ func TestConnectionComplete(t *testing.T) {
 			t.Fatalf("Poll: %v", err)
 		}
 
-		conn, ok := s.HCI.Connection()
+		conn, ok := s.HCI.NextConnectionEvent()
 		if !ok {
 			t.Fatal("no connection reported")
 		}
@@ -322,11 +317,10 @@ func TestDisconnectionComplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if !s.HCI.HasDisconnection() {
-		t.Fatal("HasDisconnection = false; want true")
+	disc, ok := s.HCI.NextConnectionEvent()
+	if !ok || !disc.Disconnected {
+		t.Fatalf("NextConnectionEvent = %v, %v; want a disconnection", disc, ok)
 	}
-
-	disc, _ := s.HCI.Disconnection()
 	if disc.Handle != 0x0040 {
 		t.Errorf("Handle = %#x; want 0x40", disc.Handle)
 	}
@@ -334,9 +328,8 @@ func TestDisconnectionComplete(t *testing.T) {
 		t.Errorf("Reason = %#x; want %#x", disc.Reason, ReasonRemoteUserTerminated)
 	}
 
-	s.HCI.ClearConnection()
-	if s.HCI.HasDisconnection() {
-		t.Error("HasDisconnection after ClearConnection = true; want false")
+	if _, ok := s.HCI.NextConnectionEvent(); ok {
+		t.Error("NextConnectionEvent on an empty queue = true; want false")
 	}
 }
 
@@ -580,7 +573,7 @@ func TestTwoEventsInOneRead(t *testing.T) {
 	if err := s.HCI.Poll(); err != nil {
 		t.Fatalf("first Poll: %v", err)
 	}
-	if !s.HCI.HasDisconnection() {
+	if ev, ok := s.HCI.NextConnectionEvent(); !ok || !ev.Disconnected {
 		t.Error("first poll did not handle the disconnection")
 	}
 
@@ -665,7 +658,7 @@ func TestPollSwallowsAParseError(t *testing.T) {
 	if err := s.HCI.Poll(); err != nil {
 		t.Errorf("Poll on a malformed packet = %v; want nil", err)
 	}
-	if s.HCI.HasAdvertisement() {
+	if s.HCI.advLen != 0 {
 		t.Error("a malformed report was reported; want not reported")
 	}
 

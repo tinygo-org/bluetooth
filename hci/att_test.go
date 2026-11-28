@@ -347,12 +347,12 @@ func TestATTClientReadResponse(t *testing.T) {
 }
 
 func TestATTClientErrorResponse(t *testing.T) {
-	s, _ := newTestATT(t)
+	// The error answers the pending request, and the request reports it.
+	s, _ := newTestATT(t, attPacket(OpError, OpReadByTypeReq, 0x01, 0x00, byte(ble.ErrAttNotFound)))
 
-	pdu := []byte{OpError, OpReadByTypeReq, 0x01, 0x00, byte(ble.ErrAttNotFound)}
-	err := s.ATT.handleData(testConnHandle, pdu)
+	err := s.ATT.ReadByTypeReq(testConnHandle, 0x0001, 0xffff, UUIDCharacteristic)
 	if err != ErrATTAttributeNotFound {
-		t.Errorf("handleData = %v; want ErrATTAttributeNotFound", err)
+		t.Errorf("ReadByTypeReq = %v; want ErrATTAttributeNotFound", err)
 	}
 
 	attErr, ok := s.ATT.LastError(testConnHandle)
@@ -368,11 +368,10 @@ func TestATTClientErrorResponse(t *testing.T) {
 }
 
 func TestATTClientErrorResponseOtherCode(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := newTestATT(t, attPacket(OpError, OpWriteReq, 0x01, 0x00, byte(ble.ErrAttWriteNotPermitted)))
 
-	pdu := []byte{OpError, OpWriteReq, 0x01, 0x00, byte(ble.ErrAttWriteNotPermitted)}
-	if err := s.ATT.handleData(testConnHandle, pdu); err != ErrATTOp {
-		t.Errorf("handleData = %v; want ErrATTOp", err)
+	if err := s.ATT.WriteReq(testConnHandle, 0x0001, []byte{1}); err != ErrATTOp {
+		t.Errorf("WriteReq = %v; want ErrATTOp", err)
 	}
 
 	attErr, _ := s.ATT.LastError(testConnHandle)
