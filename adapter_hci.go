@@ -48,7 +48,11 @@ func (a *hciAdapter) enable() error {
 		return err
 	}
 
-	return a.hci.SetLEEventMask(0x00000000000003FF)
+	if err := a.hci.SetLEEventMask(0x00000000000003FF); err != nil {
+		return err
+	}
+
+	return a.hci.ReadLEBufferSize()
 }
 
 func (a *hciAdapter) Address() (MACAddress, error) {
