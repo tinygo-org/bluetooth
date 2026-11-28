@@ -809,3 +809,25 @@ func TestDataLengthChange(t *testing.T) {
 		t.Errorf("handleEventData on a short event = %v; want ErrInvalidPacket", err)
 	}
 }
+
+func TestNewlyEnabledLEEventsAreNotErrors(t *testing.T) {
+	for _, sub := range []uint8{LEMetaPHYUpdateComplete, LEMetaExtendedAdvertisingReport, LEMetaChannelSelectionAlgorithm} {
+		if _, err := parseEvent(leEvent(sub, 0x00, 0x40, 0x00, 0x01, 0x01)); err != nil {
+			t.Errorf("subevent %#x: handleEventData = %v; want nil", sub, err)
+		}
+
+		s := newTestStack(&fakeTransport{})
+		var got uint8
+		s.HCI.SetLEEventHandler(func(subevent uint8, params []byte) (bool, error) {
+			got = subevent
+			return true, nil
+		})
+		pkt := leEvent(sub, 0x00, 0x40, 0x00, 0x01, 0x01)
+		if err := s.HCI.handleEventData(pkt[1:]); err != nil {
+			t.Errorf("subevent %#x with a handler: %v", sub, err)
+		}
+		if got != sub {
+			t.Errorf("handler saw subevent %#x; want %#x", got, sub)
+		}
+	}
+}
