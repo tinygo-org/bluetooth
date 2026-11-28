@@ -233,3 +233,11 @@ func (d Device) Connected() (bool, error) {
 func (d Device) RequestConnectionParams(params ConnectionParams) error {
 	return nil
 }
+
+// SetDataLength asks for link layer payloads of up to txOctets bytes on this
+// connection.
+//
+// WebBluetooth has no API for it, so this returns an error.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	return errNotSupported
+}
