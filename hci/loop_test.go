@@ -274,6 +274,74 @@ func TestSendWaitingOnAClosedConnectionFails(t *testing.T) {
 		t.Errorf("pendingPkt = %d; want 0", s.HCI.pendingPkt)
 	}
 }
+
+// echoController answers each command with a Command Complete for its opcode.
+type echoController struct {
+	mu  sync.Mutex
+	f   fakeTransport
+	ret map[uint16][]byte
+}
+
+func (c *echoController) StartRead() {}
+func (c *echoController) EndRead()   {}
+func (c *echoController) Buffered() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.f.Buffered()
+}
+func (c *echoController) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.f.Read(b)
+}
+func (c *echoController) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(b) >= 4 && b[0] == PacketCommand {
+		opcode := uint16(b[1]) | uint16(b[2])<<8
+		c.f.rx = append(c.f.rx, commandComplete(opcode, 0, c.ret[opcode]...))
+	}
+	return len(b), nil
+}
+
+func TestCommandResultsDoNotMix(t *testing.T) {
+	addr := []byte{1, 2, 3, 4, 5, 6}
+	c := &echoController{ret: map[uint16][]byte{
+		OpCode(OGFInfoParam, OCFReadBDAddr):    addr,
+		OpCode(OGFLECtrl, OCFLEReadBufferSize): {100, 0, 5},
+	}}
+
+	s := NewStack(c)
+	s.HCI.commandTimeout = time.Second
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, fn := range []func() error{s.HCI.ReadBdAddr, s.HCI.ReadLEBufferSize} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				if err := fn(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("command failed: %v", err)
+	}
+	if got := s.HCI.Address().MAC; !bytes.Equal(got[:], addr) {
+		t.Errorf("Address = %v; want %v", got, addr)
+	}
+	if got := s.HCI.ACLDataLength(); got != 100 {
+		t.Errorf("ACLDataLength = %d; want 100", got)
+	}
+}
+
 // attController answers each ATT Read Request and serves queued events.
 type attController struct {
 	mu sync.Mutex

@@ -222,11 +222,10 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		0x0006); err != nil {         // maxCeLength
 
 		a.endConnect(att)
+		if err == hci.ErrCommandFailed {
+			return Device{}, ErrConnect
+		}
 		return Device{}, err
-	}
-	if a.hci.CommandStatus() != 0 {
-		a.endConnect(att)
-		return Device{}, ErrConnect
 	}
 
 	// Keep the attempt until the cancel completes, so its event cannot reach a
@@ -320,6 +319,18 @@ func (d Device) Disconnect() error {
 
 	d.adapter.removeConnection(d)
 	return nil
+}
+
+// SetDataLength asks the controller to send link layer payloads of up to
+// txOctets bytes, from 27 to 251, on this connection. A txTime of 0 asks for
+// the longest transmit time, so that the payload length also holds on the
+// coded PHY. The peer and the controller may settle on less.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	if txTime == 0 {
+		txTime = 0x4290
+	}
+
+	return d.adapter.hci.LESetDataLength(d.handle, txOctets, txTime)
 }
 
 func (d Device) Connected() (bool, error) {

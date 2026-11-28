@@ -303,3 +303,40 @@ func TestStop(t *testing.T) {
 		t.Errorf("Stop = %v; want nil", err)
 	}
 }
+
+func TestLESetDataLength(t *testing.T) {
+	opcode := OpCode(OGFLECtrl, OCFLESetDataLength)
+
+	t.Run("sends the command", func(t *testing.T) {
+		s, f := answering(opcode, 0x40, 0x00)
+
+		if err := s.HCI.LESetDataLength(0x0040, 251, 2120); err != nil {
+			t.Fatalf("LESetDataLength: %v", err)
+		}
+		wantCommand(t, f, 0, opcode, 0x40, 0x00, 0xfb, 0x00, 0x48, 0x08)
+	})
+
+	t.Run("a failed status is an error", func(t *testing.T) {
+		f := &fakeTransport{rx: [][]byte{commandComplete(opcode, 0x02, 0x40, 0x00)}}
+		s := newTestStack(f)
+
+		if err := s.HCI.LESetDataLength(0x0040, 251, 2120); err != ErrCommandFailed {
+			t.Errorf("LESetDataLength = %v; want ErrCommandFailed", err)
+		}
+	})
+
+	t.Run("out of range values are refused", func(t *testing.T) {
+		for _, tc := range []struct{ octets, time uint16 }{
+			{26, 2120}, {252, 2120}, {251, 327}, {251, 0x4291},
+		} {
+			f := &fakeTransport{}
+			s := newTestStack(f)
+			if err := s.HCI.LESetDataLength(0x0040, tc.octets, tc.time); err != ErrInvalidParam {
+				t.Errorf("LESetDataLength(%d, %d) = %v; want ErrInvalidParam", tc.octets, tc.time, err)
+			}
+			if len(f.tx) != 0 {
+				t.Errorf("LESetDataLength(%d, %d) sent a command", tc.octets, tc.time)
+			}
+		}
+	})
+}
