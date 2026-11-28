@@ -215,8 +215,8 @@ func TestReadLEBufferSize(t *testing.T) {
 		if err := s.HCI.ReadLEBufferSize(); err != nil {
 			t.Fatalf("ReadLEBufferSize: %v", err)
 		}
-		if s.ATT.maxMTU != 27 {
-			t.Errorf("maxMTU = %d; want 27", s.ATT.maxMTU)
+		if s.HCI.ACLDataLength() != 27 {
+			t.Errorf("ACLDataLength = %d; want 27", s.HCI.ACLDataLength())
 		}
 		if s.HCI.maxPkt != 4 {
 			t.Errorf("maxPkt = %d; want 4", s.HCI.maxPkt)
@@ -224,26 +224,56 @@ func TestReadLEBufferSize(t *testing.T) {
 	})
 
 	t.Run("a length in range is used as it is", func(t *testing.T) {
-		s, _ := answering(opcode, 0xf0, 0x00, 0x08)
+		s, _ := answering(opcode, 0xfb, 0x00, 0x08)
 
 		if err := s.HCI.ReadLEBufferSize(); err != nil {
 			t.Fatalf("ReadLEBufferSize: %v", err)
 		}
-		if s.ATT.maxMTU != 240 {
-			t.Errorf("maxMTU = %d; want 240", s.ATT.maxMTU)
+		if s.HCI.ACLDataLength() != 251 {
+			t.Errorf("ACLDataLength = %d; want 251", s.HCI.ACLDataLength())
 		}
 	})
 
-	t.Run("a large packet length is clamped to the maximum MTU", func(t *testing.T) {
-		// The response buffers are sized for MaximumMTU, so a controller that
-		// offers more must not raise the MTU past it.
+	t.Run("a large packet length is clamped to the write buffer", func(t *testing.T) {
 		s, _ := answering(opcode, 0x00, 0x04, 0x08)
+
+		if err := s.HCI.ReadLEBufferSize(); err != nil {
+			t.Fatalf("ReadLEBufferSize: %v", err)
+		}
+		if s.HCI.ACLDataLength() != 251 {
+			t.Errorf("ACLDataLength = %d; want 251", s.HCI.ACLDataLength())
+		}
+	})
+
+	t.Run("the ATT MTU does not follow the packet length", func(t *testing.T) {
+		s, _ := answering(opcode, 0x1b, 0x00, 0x08)
 
 		if err := s.HCI.ReadLEBufferSize(); err != nil {
 			t.Fatalf("ReadLEBufferSize: %v", err)
 		}
 		if s.ATT.maxMTU != MaximumMTU {
 			t.Errorf("maxMTU = %d; want %d", s.ATT.maxMTU, MaximumMTU)
+		}
+	})
+
+	t.Run("zero falls back to the shared buffers", func(t *testing.T) {
+		shared := OpCode(OGFInfoParam, OCFReadBufferSize)
+		f := &fakeTransport{rx: [][]byte{
+			commandComplete(opcode, 0, 0x00, 0x00, 0x00),
+			// ACL length, SCO length, ACL count, SCO count
+			commandComplete(shared, 0, 0x40, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00),
+		}}
+		s := newTestStack(f)
+
+		if err := s.HCI.ReadLEBufferSize(); err != nil {
+			t.Fatalf("ReadLEBufferSize: %v", err)
+		}
+		wantCommand(t, f, 1, shared)
+		if s.HCI.ACLDataLength() != 64 {
+			t.Errorf("ACLDataLength = %d; want 64", s.HCI.ACLDataLength())
+		}
+		if s.HCI.maxPkt != 6 {
+			t.Errorf("maxPkt = %d; want 6", s.HCI.maxPkt)
 		}
 	})
 

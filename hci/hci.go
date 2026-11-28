@@ -27,6 +27,7 @@ const (
 
 	// OGFInfoParam
 	OCFReadLocalVersion = 0x0001
+	OCFReadBufferSize   = 0x0005
 	OCFReadBDAddr       = 0x0009
 
 	// OGFStatusParam
@@ -88,6 +89,15 @@ const (
 	hciACLLenPos = 4
 	hciEvtLenPos = 2
 
+	// The packet boundary flags of an ACL packet. See Core v5.4 Vol 4 Part E
+	// section 5.4.2.
+	aclFirstNonFlushable = 0x0000
+	aclContinuing        = 0x1000
+
+	// minACLLength is the smallest LE ACL data length a controller may
+	// report. See Core v5.4 Vol 6 Part B section 4.5.10.
+	minACLLength = 27
+
 	CIDATT       = 0x0004
 	bleCTL       = 0x0008
 	CIDSignaling = 0x0005
@@ -145,6 +155,7 @@ type HCI struct {
 	cmdCompleteStatus uint8
 	cmdResponse       []byte
 	scanning          bool
+	aclLen            uint16
 	maxPkt            uint16
 	pendingPkt        uint16
 
@@ -275,6 +286,7 @@ func newHCI(t Transport) *HCI {
 		transport:       t,
 		buf:             make([]byte, ReadBufferSize),
 		writebuf:        make([]byte, 256),
+		aclLen:          minACLLength,
 		commandTimeout:  3 * time.Second,
 		responseTimeout: 10 * time.Second,
 		retryDelay:      5 * time.Millisecond,
@@ -515,6 +527,10 @@ func (h *HCI) SetLEEventMask(eventMask uint64) error {
 	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|0x01, b[:])
 }
 
+// ReadLEBufferSize reads the size and number of the controller ACL buffers.
+// A controller without LE buffers of its own reports zero, and then shares
+// the buffers that Read Buffer Size reports. See Core v5.4 Vol 4 Part E
+// section 7.8.2.
 func (h *HCI) ReadLEBufferSize() error {
 	if err := h.SendCommand(OGFLECtrl<<OGFCommandPos | OCFLEReadBufferSize); err != nil {
 		return err
@@ -526,20 +542,43 @@ func (h *HCI) ReadLEBufferSize() error {
 	}
 
 	pktLen := binary.LittleEndian.Uint16(h.cmdResponse[0:])
-	h.maxPkt = uint16(h.cmdResponse[2])
+	maxPkt := uint16(h.cmdResponse[2])
 
-	// pkt len must be at least 27 bytes
-	if pktLen < 27 {
-		pktLen = 27
+	if pktLen == 0 || maxPkt == 0 {
+		if err := h.SendCommand(OGFInfoParam<<OGFCommandPos | OCFReadBufferSize); err != nil {
+			return err
+		}
+		if len(h.cmdResponse) < 7 {
+			return ErrInvalidPacket
+		}
+
+		pktLen = binary.LittleEndian.Uint16(h.cmdResponse[0:])
+		maxPkt = binary.LittleEndian.Uint16(h.cmdResponse[3:])
 	}
 
-	// The response buffers are sized for MaximumMTU, so a controller that
-	// offers more than that must not raise the MTU above it.
-	if pktLen > MaximumMTU {
-		pktLen = MaximumMTU
+	h.setBufferSize(pktLen, maxPkt)
+
+	return nil
+}
+
+func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
+	if pktLen < minACLLength {
+		pktLen = minACLLength
 	}
 
-	return h.att.SetMaxMTU(pktLen)
+	// A fragment has to fit in the write buffer after the 5 byte header.
+	if limit := uint16(len(h.writebuf) - 5); pktLen > limit {
+		pktLen = limit
+	}
+
+	h.aclLen = pktLen
+	h.maxPkt = maxPkt
+}
+
+// ACLDataLength returns the largest ACL fragment that is sent to the
+// controller.
+func (h *HCI) ACLDataLength() uint16 {
+	return h.aclLen
 }
 
 func (h *HCI) LESetScanEnable(enabled, duplicates bool) error {
@@ -714,24 +753,46 @@ func (h *HCI) SendWithoutResponse(opcode uint16, params []byte) error {
 	return nil
 }
 
+// SendACLPacket sends an L2CAP PDU on a connection. A PDU larger than the
+// controller ACL data length goes out in fragments. See Core v5.4 Vol 4 Part E
+// section 5.4.2.
 func (h *HCI) SendACLPacket(handle, cid uint16, data []byte) error {
-	h.writebuf[0] = PacketACLData
-	binary.LittleEndian.PutUint16(h.writebuf[1:], handle)
-	binary.LittleEndian.PutUint16(h.writebuf[3:], uint16(len(data)+4))
-	binary.LittleEndian.PutUint16(h.writebuf[5:], uint16(len(data)))
-	binary.LittleEndian.PutUint16(h.writebuf[7:], cid)
-
-	copy(h.writebuf[9:], data)
-
-	if debug {
-		println("hci send acl data", handle, cid, hex.EncodeToString(h.writebuf[:9+len(data)]))
+	if len(data) > 0xffff-4 {
+		return errInvalidPayloadLength
 	}
 
-	if _, err := h.write(h.writebuf[:9+len(data)]); err != nil {
-		return err
-	}
+	var hdr [4]byte
+	binary.LittleEndian.PutUint16(hdr[0:], uint16(len(data)))
+	binary.LittleEndian.PutUint16(hdr[2:], cid)
 
-	h.pendingPkt++
+	total := len(hdr) + len(data)
+	flags := uint16(aclFirstNonFlushable)
+	for sent := 0; sent < total; {
+		n := min(total-sent, int(h.aclLen))
+
+		h.writebuf[0] = PacketACLData
+		binary.LittleEndian.PutUint16(h.writebuf[1:], handle&0x0fff|flags)
+		binary.LittleEndian.PutUint16(h.writebuf[3:], uint16(n))
+
+		p := h.writebuf[5 : 5+n]
+		c := 0
+		if sent < len(hdr) {
+			c = copy(p, hdr[sent:])
+		}
+		copy(p[c:], data[sent+c-len(hdr):])
+
+		if debug {
+			println("hci send acl data", handle, cid, hex.EncodeToString(h.writebuf[:5+n]))
+		}
+
+		if _, err := h.write(h.writebuf[:5+n]); err != nil {
+			return err
+		}
+
+		h.pendingPkt++
+		sent += n
+		flags = aclContinuing
+	}
 
 	return nil
 }
