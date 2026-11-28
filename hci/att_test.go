@@ -68,6 +68,31 @@ func newTestATT(t *testing.T, rx ...[]byte) (*Stack, *fakeTransport) {
 	return s, f
 }
 
+// pendingATT returns a test stack with a request waiting for its response.
+func pendingATT(t *testing.T) (*Stack, *fakeTransport) {
+	t.Helper()
+
+	s, f := newTestATT(t)
+	if err := s.ATT.startRequest(testConnHandle); err != nil {
+		t.Fatalf("startRequest: %v", err)
+	}
+
+	return s, f
+}
+
+func TestATTResponseWithoutARequestIsIgnored(t *testing.T) {
+	s, _ := newTestATT(t)
+
+	if err := s.ATT.handleData(testConnHandle, []byte{OpReadResponse, 1, 2, 3}); err != nil {
+		t.Fatalf("handleData: %v", err)
+	}
+
+	cd, _ := s.ATT.ConnectionData(testConnHandle)
+	if cd.responded || len(cd.Value) != 0 {
+		t.Errorf("responded = %v, Value = %#v; want no response", cd.responded, cd.Value)
+	}
+}
+
 func TestATTServerReadByGroupRequest(t *testing.T) {
 	// A primary service with a 16 bit UUID.
 	s, f := newTestATT(t)
@@ -131,6 +156,33 @@ func TestATTServerReadRequest(t *testing.T) {
 
 	got := sentPDU(t, f, 0)
 	want := []byte{OpReadResponse, 99}
+	if !bytes.Equal(got, want) {
+		t.Errorf("response = %#v; want %#v", got, want)
+	}
+}
+
+func TestATTServerReadRequestEmptyValue(t *testing.T) {
+	s, f := newTestATT(t)
+
+	svc := s.ATT.AddLocalAttribute(AttributeTypeService, 0,
+		UUIDPrimaryService.UUID(), 0, nil)
+	chr := s.ATT.AddLocalAttribute(AttributeTypeCharacteristic, svc,
+		UUIDCharacteristic.UUID(), 0x02, nil)
+	val := s.ATT.AddLocalAttribute(AttributeTypeCharacteristicValue, chr,
+		ble.New16BitUUID(0x2a19), 0x02, nil)
+
+	s.ATT.AddLocalCharacteristic(chr, 0x02, val, ble.New16BitUUID(0x2a19),
+		CharacteristicHandler{
+			ReadValue: func() ([]byte, error) { return nil, nil },
+		})
+
+	pdu := []byte{OpReadReq, byte(val), byte(val >> 8)}
+	if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
+		t.Fatalf("handleData: %v", err)
+	}
+
+	got := sentPDU(t, f, 0)
+	want := []byte{OpReadResponse}
 	if !bytes.Equal(got, want) {
 		t.Errorf("response = %#v; want %#v", got, want)
 	}
@@ -275,7 +327,7 @@ func TestATTServerNoHandlerIsAnError(t *testing.T) {
 }
 
 func TestATTClientReadByGroupResponse(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := pendingATT(t)
 
 	// Two services, each with a 16 bit UUID.
 	pdu := []byte{OpReadByGroupResponse, 6,
@@ -306,7 +358,7 @@ func TestATTClientReadByGroupResponse(t *testing.T) {
 }
 
 func TestATTClientReadByTypeResponse(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := pendingATT(t)
 
 	// One characteristic: declaration handle, properties, value handle, UUID.
 	pdu := []byte{OpReadByTypeResponse, 7,
@@ -334,7 +386,7 @@ func TestATTClientReadByTypeResponse(t *testing.T) {
 }
 
 func TestATTClientReadResponse(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := pendingATT(t)
 
 	if err := s.ATT.handleData(testConnHandle, []byte{OpReadResponse, 1, 2, 3}); err != nil {
 		t.Fatalf("handleData: %v", err)
@@ -740,7 +792,7 @@ func TestATTServerFindInfoRequestNothingFound(t *testing.T) {
 }
 
 func TestATTClientFindInfoResponse(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := pendingATT(t)
 
 	// Format 1, then handle and 16 bit UUID pairs.
 	pdu := []byte{OpFindInfoResponse, 0x01, 0x04, 0x00, 0x02, 0x29}
@@ -769,7 +821,7 @@ func TestATTMTUAndSetMaxMTU(t *testing.T) {
 	if err := s.ATT.handleData(testConnHandle, []byte{OpMTUReq, 0xf0, 0x00}); err != nil {
 		t.Fatalf("handleData: %v", err)
 	}
-	if got := s.ATT.MTU(); got != 100 {
+	if got := s.ATT.MTU(testConnHandle); got != 100 {
 		t.Errorf("MTU = %d; want 100", got)
 	}
 
@@ -784,18 +836,18 @@ func TestATTMTUStartsAtTheDefault(t *testing.T) {
 	// server uses it as the size budget for a discovery response.
 	s, _ := newTestATT(t)
 
-	if got := s.ATT.MTU(); got != DefaultMTU {
+	if got := s.ATT.MTU(testConnHandle); got != DefaultMTU {
 		t.Errorf("MTU = %d; want %d", got, DefaultMTU)
 	}
 }
 
 func TestATTMTUResponseIsRecorded(t *testing.T) {
-	s, _ := newTestATT(t)
+	s, _ := pendingATT(t)
 
 	if err := s.ATT.handleData(testConnHandle, []byte{OpMTUResponse, 0x40, 0x00}); err != nil {
 		t.Fatalf("handleData: %v", err)
 	}
-	if got := s.ATT.MTU(); got != 0x40 {
+	if got := s.ATT.MTU(testConnHandle); got != 0x40 {
 		t.Errorf("MTU = %d; want 64", got)
 	}
 }
@@ -919,7 +971,7 @@ func TestATTFindInfoResponseParsing(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _ := newTestATT(t)
+			s, _ := pendingATT(t)
 
 			// This must not panic, whatever the response claims.
 			if err := s.ATT.handleData(testConnHandle, tc.pdu); err != tc.want {

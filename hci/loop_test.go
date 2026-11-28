@@ -274,3 +274,73 @@ func TestSendWaitingOnAClosedConnectionFails(t *testing.T) {
 		t.Errorf("pendingPkt = %d; want 0", s.HCI.pendingPkt)
 	}
 }
+// attController answers each ATT Read Request and serves queued events.
+type attController struct {
+	mu sync.Mutex
+	f  fakeTransport
+}
+
+func (c *attController) StartRead() {}
+func (c *attController) EndRead()   {}
+func (c *attController) Buffered() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.f.Buffered()
+}
+func (c *attController) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.f.Read(b)
+}
+func (c *attController) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(b) > 9 && b[0] == PacketACLData && b[9] == OpReadReq {
+		c.f.rx = append(c.f.rx, attPacket(OpReadResponse, 7))
+	}
+	return len(b), nil
+}
+func (c *attController) queue(pkts ...[]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.f.rx = append(c.f.rx, pkts...)
+}
+
+func TestATTRequestsWhileConnectionsChange(t *testing.T) {
+	c := &attController{}
+	s := NewStack(c)
+	s.HCI.responseTimeout = time.Second
+	if err := s.ATT.addConnection(testConnHandle); err != nil {
+		t.Fatalf("addConnection: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			c.queue(connComplete(0, 0x0041, 0x01),
+				event(EventDisconnComplete, 0x00, 0x41, 0x00, ReasonRemoteUserTerminated))
+			_ = s.HCI.Poll()
+		}
+	}()
+
+	for i := range 200 {
+		if err := s.ATT.ReadReq(testConnHandle, 0x0003); err != nil {
+			t.Fatalf("ReadReq %d: %v", i, err)
+		}
+		cd, _ := s.ATT.ConnectionData(testConnHandle)
+		if !bytes.Equal(cd.Value, []byte{7}) {
+			t.Fatalf("Value %d = %#v; want 7", i, cd.Value)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+}
