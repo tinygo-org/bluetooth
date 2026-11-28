@@ -542,12 +542,9 @@ func TestACLPacketWithMismatchedLengths(t *testing.T) {
 	binary.LittleEndian.PutUint16(pkt[7:], CIDATT)
 
 	s := newTestStack(&fakeTransport{})
-	copy(s.HCI.buf, pkt)
-	s.HCI.end = len(pkt)
-	s.HCI.pos = len(pkt)
 
-	if _, err := s.HCI.processPacket(); err == nil {
-		t.Error("processPacket = nil; want an error for mismatched lengths")
+	if err := s.HCI.handleACLData(pkt[1:]); err == nil {
+		t.Error("handleACLData = nil; want an error for mismatched lengths")
 	}
 }
 

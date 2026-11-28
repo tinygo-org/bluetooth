@@ -31,6 +31,10 @@ type fakeTransport struct {
 	// writeErr, when set, fails the next write.
 	writeErr error
 
+	// replies are moved to rx one per write, like a controller that answers
+	// what it was sent.
+	replies [][]byte
+
 	starts, ends int
 }
 
@@ -89,6 +93,11 @@ func (f *fakeTransport) Write(buf []byte) (int, error) {
 	}
 
 	f.tx = append(f.tx, append([]byte{}, buf...))
+
+	if len(f.replies) > 0 {
+		f.rx = append(f.rx, f.replies[0])
+		f.replies = f.replies[1:]
+	}
 
 	return len(buf), nil
 }

@@ -430,13 +430,8 @@ func TestHardwareError(t *testing.T) {
 }
 
 func TestUnknownPacketType(t *testing.T) {
-	s := newTestStack(&fakeTransport{})
-	copy(s.HCI.buf, []byte{0x09, 1, 2, 3, 4})
-	s.HCI.end = 5
-	s.HCI.pos = 5
-
-	if _, err := s.HCI.processPacket(); err != ErrUnknown {
-		t.Errorf("processPacket = %v; want ErrUnknown", err)
+	if _, err := packetLength([]byte{0x09, 1, 2, 3, 4}); err != ErrUnknown {
+		t.Errorf("packetLength = %v; want ErrUnknown", err)
 	}
 }
 
@@ -455,13 +450,9 @@ func TestACLPacketLongerThanTheBufferCanHold(t *testing.T) {
 	// The ACL length comes off the wire. A length that no buffer could ever
 	// hold has to be rejected rather than waited on.
 	pkt := []byte{PacketACLData, 0x40, 0x00, 0xff, 0xff, 0, 0, 0, 0}
-	s := newTestStack(&fakeTransport{})
-	copy(s.HCI.buf, pkt)
-	s.HCI.end = len(pkt)
-	s.HCI.pos = len(pkt)
 
-	if _, err := s.HCI.processPacket(); err != ErrInvalidPacket {
-		t.Errorf("processPacket = %v; want ErrInvalidPacket", err)
+	if _, err := packetLength(pkt); err != ErrInvalidPacket {
+		t.Errorf("packetLength = %v; want ErrInvalidPacket", err)
 	}
 }
 
