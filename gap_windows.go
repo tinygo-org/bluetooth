@@ -778,6 +778,14 @@ func (d Device) RequestConnectionParams(params ConnectionParams) error {
 	return nil
 }
 
+// SetDataLength asks for link layer payloads of up to txOctets bytes on this
+// connection.
+//
+// WinRT has no API for it, so this returns an error.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	return errNotSupported
+}
+
 // preferredConnectionParameters returns the Windows preset for the priority.
 // The caller must release the result.
 func preferredConnectionParameters(priority ConnectionPriority) (*bluetooth.BluetoothLEPreferredConnectionParameters, error) {
