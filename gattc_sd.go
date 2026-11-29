@@ -525,5 +525,5 @@ func (c DeviceCharacteristic) ReadWithContext(ctx context.Context, data []byte) 
 
 // GetMTU returns the MTU for the characteristic.
 func (c DeviceCharacteristic) GetMTU() (uint16, error) {
-	return uint16(C.BLE_GATT_ATT_MTU_DEFAULT), nil
+	return connMTU.Get(), nil
 }

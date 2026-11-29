@@ -15,6 +15,9 @@ import "unsafe"
 
 import "context"
 
+// eventBufExtra is the space after ble_evt_t for event data.
+const eventBufExtra = 23
+
 //export assertHandler
 func assertHandler(pc uint32, line_number uint16, p_file_name *byte) {
 	println("SoftDevice assert")

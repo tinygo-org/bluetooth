@@ -32,7 +32,7 @@ var currentConnection = volatileHandle{handle: volatile.Register16{C.BLE_CONN_HA
 // Globally allocated buffer for incoming SoftDevice events.
 var eventBuf struct {
 	C.ble_evt_t
-	buf [23]byte
+	buf [eventBufExtra]byte
 }
 
 func init() {

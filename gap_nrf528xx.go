@@ -12,8 +12,8 @@ import "C"
 // SoftDevice pick the transmit time. The peer and the controller may settle on
 // less.
 //
-// The SoftDevice caps the length at the configured ATT MTU + 4 and the event
-// length. The default config allows only 27, so more returns an error.
+// When the SoftDevice RAM only fits its default config, Enable uses that and
+// the limit is 27, so more returns an error.
 func (d Device) SetDataLength(txOctets, txTime uint16) error {
 	params := C.ble_gap_data_length_params_t{
 		max_tx_octets:  C.uint16_t(txOctets),
