@@ -14,6 +14,7 @@ import (
 
 /*
 #include "ble_gap.h"
+#include "ble_gattc.h"
 */
 import "C"
 
@@ -166,7 +167,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	connectionAttempt.state.Set(1)
 
 	// Start the connection attempt. We'll get a signal in the event handler.
-	errCode := C.sd_ble_gap_connect(&addr, &scanParams, &connectionParams, C.BLE_CONN_CFG_TAG_DEFAULT)
+	errCode := C.sd_ble_gap_connect(&addr, &scanParams, &connectionParams, connCfgTag)
 	if errCode != 0 {
 		connectionAttempt.state.Set(0)
 		return Device{}, Error(errCode)
@@ -179,6 +180,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 			// Successfully connected.
 			connectionAttempt.state.Set(0)
 			connectionHandle := connectionAttempt.connectionHandle
+			requestMTU(connectionHandle)
 			return Device{
 				connectionHandle: connectionHandle,
 			}, nil
@@ -191,6 +193,25 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 			// supports them.
 			arm.Asm("wfe")
 		}
+	}
+}
+
+// mtuExchange is 1 while an MTU request waits for its response.
+var mtuExchange volatile.Register8
+
+// requestMTU asks the peer for the larger MTU and waits for the answer, since
+// the SoftDevice runs one GATT client procedure at a time.
+func requestMTU(connHandle C.uint16_t) {
+	if maxMTU == C.BLE_GATT_ATT_MTU_DEFAULT {
+		return
+	}
+	mtuExchange.Set(1)
+	if C.sd_ble_gattc_exchange_mtu_request(connHandle, C.uint16_t(maxMTU)) != 0 {
+		mtuExchange.Set(0)
+		return
+	}
+	for mtuExchange.Get() != 0 {
+		arm.Asm("wfe")
 	}
 }
 
