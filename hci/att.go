@@ -83,6 +83,7 @@ var (
 	ErrATTOp                = errors.New("bluetooth: ATT OP error")
 	ErrATTUnknownConnection = errors.New("bluetooth: ATT unknown connection")
 	ErrATTAttributeNotFound = errors.New("bluetooth: ATT attribute not found")
+	ErrATTValueTooLong      = errors.New("bluetooth: ATT value longer than the MTU allows")
 )
 
 // Service is a service found on a remote device, or one that this stack makes
@@ -299,6 +300,7 @@ type ConnectionData struct {
 	Descriptors     []Descriptor
 	Value           []byte
 
+	pending         bool
 	responded       bool
 	errored         bool
 	lastErrorOpcode uint8
@@ -311,10 +313,17 @@ type ConnectionData struct {
 type ATT struct {
 	hci           *HCI
 	busy          sync.Mutex
-	mtu           uint16
 	maxMTU        uint16
 	notifications chan Notification
 
+	// txbuf holds an outgoing PDU with a caller supplied value, so that
+	// building it does not allocate. txMu guards it.
+	txMu  sync.Mutex
+	txbuf [MaximumMTU]byte
+
+	// mu guards connections, connectionsData and the fields of each
+	// ConnectionData. It is never held while sending or waiting.
+	mu                   sync.Mutex
 	connections          []uint16
 	connectionsData      map[uint16]*ConnectionData
 	lastHandle           uint16
@@ -333,7 +342,6 @@ func newATT(hci *HCI) *ATT {
 		lastHandle:           0x0001,
 		attributes:           []attribute{},
 		localServices:        []Service{},
-		mtu:                  DefaultMTU,
 		maxMTU:               MaximumMTU,
 	}
 }
@@ -427,15 +435,7 @@ func (a *ATT) WriteCmd(connectionHandle, valueHandle uint16, data []byte) error 
 	a.busy.Lock()
 	defer a.busy.Unlock()
 
-	var b [3]byte
-	b[0] = OpWriteCmd
-	binary.LittleEndian.PutUint16(b[1:], valueHandle)
-
-	if err := a.sendReq(connectionHandle, append(b[:], data...)); err != nil {
-		return err
-	}
-
-	return nil
+	return a.sendWithValue(connectionHandle, OpWriteCmd, valueHandle, data)
 }
 
 func (a *ATT) WriteReq(connectionHandle, valueHandle uint16, data []byte) error {
@@ -446,15 +446,29 @@ func (a *ATT) WriteReq(connectionHandle, valueHandle uint16, data []byte) error 
 	a.busy.Lock()
 	defer a.busy.Unlock()
 
-	var b [3]byte
-	b[0] = OpWriteReq
-	binary.LittleEndian.PutUint16(b[1:], valueHandle)
-
-	if err := a.sendReq(connectionHandle, append(b[:], data...)); err != nil {
+	if err := a.sendWithValue(connectionHandle, OpWriteReq, valueHandle, data); err != nil {
 		return err
 	}
 
 	return a.waitUntilResponse(connectionHandle)
+}
+
+// sendWithValue sends a request that carries an attribute handle and a value.
+// The value has to fit in the MTU of the connection, less the 3 byte header.
+// See Core v5.4 Vol 3 Part F sections 3.4.5.1 and 3.4.5.3.
+func (a *ATT) sendWithValue(connectionHandle uint16, opcode uint8, valueHandle uint16, data []byte) error {
+	if 3+len(data) > int(a.MTU(connectionHandle)) {
+		return ErrATTValueTooLong
+	}
+
+	a.txMu.Lock()
+	defer a.txMu.Unlock()
+
+	a.txbuf[0] = opcode
+	binary.LittleEndian.PutUint16(a.txbuf[1:], valueHandle)
+	n := 3 + copy(a.txbuf[3:], data)
+
+	return a.sendReq(connectionHandle, a.txbuf[:n])
 }
 
 func (a *ATT) MTUReq(connectionHandle uint16) error {
@@ -482,9 +496,18 @@ func (a *ATT) MTUReq(connectionHandle uint16) error {
 	return a.waitUntilResponse(connectionHandle)
 }
 
-// MTU returns the MTU negotiated for the most recent exchange.
-func (a *ATT) MTU() uint16 {
-	return a.mtu
+// MTU returns the MTU of a connection. It is DefaultMTU until an exchange
+// raises it.
+func (a *ATT) MTU(connectionHandle uint16) uint16 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cd, ok := a.connectionsData[connectionHandle]
+	if !ok {
+		return DefaultMTU
+	}
+
+	return cd.MTU
 }
 
 // Notifications returns the channel that carries notifications and
@@ -492,6 +515,13 @@ func (a *ATT) MTU() uint16 {
 // dropped when it is full.
 func (a *ATT) Notifications() <-chan Notification {
 	return a.notifications
+}
+
+// agreedMTU is the MTU of a connection after an exchange, the smaller of the
+// two sides but at least DefaultMTU. See Core v5.4 Vol 3 Part F section
+// 3.4.2.2.
+func (a *ATT) agreedMTU(remote uint16) uint16 {
+	return max(min(remote, a.maxMTU), DefaultMTU)
 }
 
 // SetMaxMTU sets the largest MTU that this stack accepts.
@@ -502,7 +532,7 @@ func (a *ATT) SetMaxMTU(mtu uint16) error {
 }
 
 func (a *ATT) sendReq(handle uint16, data []byte) error {
-	if err := a.clearResponse(handle); err != nil {
+	if err := a.startRequest(handle); err != nil {
 		return err
 	}
 
@@ -522,19 +552,28 @@ func (a *ATT) SendNotification(handle uint16, data []byte) error {
 		println("att.sendNotifications:", handle, "data:", hex.EncodeToString(data))
 	}
 
-	a.busy.Lock()
-	defer a.busy.Unlock()
+	// Not under busy, so that a handler inside Poll can notify while a
+	// request on another goroutine waits for its response.
+	a.txMu.Lock()
+	defer a.txMu.Unlock()
 
-	var b [3]byte
-	b[0] = OpHandleNotify
-	binary.LittleEndian.PutUint16(b[1:], handle)
+	a.txbuf[0] = OpHandleNotify
+	binary.LittleEndian.PutUint16(a.txbuf[1:], handle)
+	n := 3 + copy(a.txbuf[3:], data)
 
-	for _, connection := range a.connections {
+	var conns [MaxConnections]uint16
+	a.mu.Lock()
+	count := copy(conns[:], a.connections)
+	a.mu.Unlock()
+
+	for _, connection := range conns[:count] {
 		if debug {
 			println("att.sendNotifications: sending to", connection)
 		}
 
-		if err := a.hci.SendACLPacket(connection, CIDATT, append(b[:], data...)); err != nil {
+		// A value longer than the MTU less 3 is cut short. See Core v5.4
+		// Vol 3 Part F section 3.4.7.1.
+		if err := a.hci.SendACLPacket(connection, CIDATT, a.txbuf[:min(n, int(a.MTU(connection)))]); err != nil {
 			return err
 		}
 	}
@@ -543,7 +582,7 @@ func (a *ATT) SendNotification(handle uint16, data []byte) error {
 }
 
 func (a *ATT) sendError(handle uint16, opcode uint8, hdl uint16, code ble.AttributeProtocolError) error {
-	if err := a.clearResponse(handle); err != nil {
+	if _, err := a.ConnectionData(handle); err != nil {
 		return err
 	}
 
@@ -587,6 +626,17 @@ func attMinLength(opcode uint8) int {
 	}
 }
 
+// attIsResponse reports whether an opcode answers a request of this side.
+func attIsResponse(opcode uint8) bool {
+	switch opcode {
+	case OpError, OpMTUResponse, OpFindInfoResponse, OpReadByTypeResponse,
+		OpReadByGroupResponse, OpReadResponse, OpWriteResponse:
+		return true
+	}
+
+	return false
+}
+
 // attEntryLength validates the entry length of a list response. The length
 // comes off the wire, so a zero would loop forever and an oversized one would
 // read past the end.
@@ -626,9 +676,27 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 		return err
 	}
 
+	// A response only counts while a request waits for it. The requester
+	// reads the result once pending is clear.
+	if attIsResponse(buf[0]) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		if !cd.pending {
+			if debug {
+				println("att.handleData: response without a request", handle, buf[0])
+			}
+			return nil
+		}
+		cd.pending = false
+	}
+
 	switch buf[0] {
 	case OpError:
+		// The error answers the pending request, which reports it. Poll may
+		// run on another goroutine, so it does not return it.
 		cd.errored = true
+		cd.responded = true
 		cd.lastErrorOpcode = buf[1]
 		cd.lastErrorHandle = binary.LittleEndian.Uint16(buf[2:])
 		cd.lastErrorCode = ble.AttributeProtocolError(buf[4])
@@ -637,25 +705,14 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 			println("att.handleData: OpERROR", handle, cd.lastErrorOpcode, cd.lastErrorCode)
 		}
 
-		switch cd.lastErrorCode {
-		case ble.ErrAttNotFound:
-			return ErrATTAttributeNotFound
-		default:
-			return ErrATTOp
-		}
-
 	case OpMTUReq:
 		if debug {
 			println("att.handleData: OpMTUReq", hex.EncodeToString(buf))
 		}
-		mtu := binary.LittleEndian.Uint16(buf[1:])
-		if mtu > a.maxMTU {
-			mtu = a.maxMTU
-		}
-
-		// save mtu for connection
+		mtu := a.agreedMTU(binary.LittleEndian.Uint16(buf[1:]))
+		a.mu.Lock()
 		cd.MTU = mtu
-		a.mtu = mtu
+		a.mu.Unlock()
 
 		var b [3]byte
 		b[0] = OpMTUResponse
@@ -669,9 +726,8 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 		if debug {
 			println("att.handleData: OpMTUResponse")
 		}
+		cd.MTU = a.agreedMTU(binary.LittleEndian.Uint16(buf[1:]))
 		cd.responded = true
-		cd.MTU = binary.LittleEndian.Uint16(buf[1:])
-		a.mtu = cd.MTU
 
 	case OpFindInfoReq:
 		if debug {
@@ -807,12 +863,16 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 		}
 
 		attrHandle := binary.LittleEndian.Uint16(buf[1:])
-		return a.handleReadReq(handle, attrHandle)
+		return a.handleRead(handle, OpReadReq, attrHandle, 0)
 
 	case OpReadBlobReq:
 		if debug {
 			println("att.handleData: OpReadBlobReq")
 		}
+
+		attrHandle := binary.LittleEndian.Uint16(buf[1:])
+		offset := binary.LittleEndian.Uint16(buf[3:])
+		return a.handleRead(handle, OpReadBlobReq, attrHandle, int(offset))
 
 	case OpReadResponse:
 		if debug {
@@ -898,6 +958,8 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 }
 
 func (a *ATT) handleReadByGroupReq(handle, start, end uint16, uuid ShortUUID) error {
+	mtu := a.MTU(handle)
+
 	var response [maximumMTUBufferLen]byte
 	response[0] = OpReadByGroupResponse
 	response[1] = 0x0 // length per service
@@ -926,7 +988,7 @@ func (a *ATT) handleReadByGroupReq(handle, start, end uint16, uuid ShortUUID) er
 				s.marshal(response[pos : pos+length])
 				pos += length
 
-				if uint16(pos+length) > a.mtu {
+				if uint16(pos+length) > mtu {
 					break
 				}
 			}
@@ -958,6 +1020,8 @@ func (a *ATT) handleReadByGroupReq(handle, start, end uint16, uuid ShortUUID) er
 }
 
 func (a *ATT) handleReadByTypeReq(handle, start, end uint16, uuid ShortUUID) error {
+	mtu := a.MTU(handle)
+
 	var response [maximumMTUBufferLen]byte
 	response[0] = OpReadByTypeResponse
 	pos := 0
@@ -992,7 +1056,7 @@ func (a *ATT) handleReadByTypeReq(handle, start, end uint16, uuid ShortUUID) err
 				c.marshal(response[pos : pos+length])
 				pos += length
 
-				if uint16(pos+length) > a.mtu {
+				if uint16(pos+length) > mtu {
 					break
 				}
 			}
@@ -1023,6 +1087,8 @@ func (a *ATT) handleReadByTypeReq(handle, start, end uint16, uuid ShortUUID) err
 }
 
 func (a *ATT) handleFindInfoReq(handle, start, end uint16) error {
+	mtu := a.MTU(handle)
+
 	var response [maximumMTUBufferLen]byte
 	response[0] = OpFindInfoResponse
 	pos := 0
@@ -1065,7 +1131,7 @@ func (a *ATT) handleFindInfoReq(handle, start, end uint16) error {
 			attr.marshal(response[pos : pos+length])
 			pos += length
 
-			if uint16(pos+length) >= a.mtu {
+			if uint16(pos+length) >= mtu {
 				break
 			}
 		}
@@ -1084,66 +1150,71 @@ func (a *ATT) handleFindInfoReq(handle, start, end uint16) error {
 	return nil
 }
 
-func (a *ATT) handleReadReq(handle, attrHandle uint16) error {
+// handleRead answers a Read Request, or a Read Blob Request from an offset.
+// The value is cut to the MTU less 1. See Core v5.4 Vol 3 Part F sections
+// 3.4.4.4 and 3.4.4.6.
+func (a *ATT) handleRead(handle uint16, opcode uint8, attrHandle uint16, offset int) error {
 	attr := a.findAttribute(attrHandle)
 	if attr == nil {
 		if debug {
-			println("att.handleReadReq: attribute not found", attrHandle)
+			println("att.handleRead: attribute not found", attrHandle)
 		}
-		return a.sendError(handle, OpReadReq, attrHandle, ble.ErrAttNotFound)
+		return a.sendError(handle, opcode, attrHandle, ble.ErrAttNotFound)
 	}
 
 	var response [maximumMTUBufferLen]byte
-	response[0] = OpReadResponse
-	pos := 1
+	response[0] = opcode + 1
+	limit := min(int(a.MTU(handle)), len(response))
 
+	var value []byte
+	readable := false
 	switch attr.typ {
 	case AttributeTypeCharacteristicValue:
 		if debug {
-			println("att.handleReadReq: reading characteristic value", attrHandle)
+			println("att.handleRead: reading characteristic value", attrHandle)
 		}
 
 		c := a.findCharacteristic(attr.parent)
-		if c != nil && c.handler.ReadValue != nil {
-			value, err := c.handler.ReadValue()
-			if err != nil {
-				return a.sendError(handle, OpReadReq, attrHandle, ble.ErrAttReadNotPermitted)
-			}
-
-			copy(response[pos:], value)
-			pos += len(value)
-
-			if err := a.hci.SendACLPacket(handle, CIDATT, response[:pos]); err != nil {
-				return err
-			}
-
-			return nil
+		if c == nil || c.handler.ReadValue == nil {
+			break
 		}
+
+		v, err := c.handler.ReadValue()
+		if err != nil {
+			return a.sendError(handle, opcode, attrHandle, ble.ErrAttReadNotPermitted)
+		}
+		value = v
+		readable = true
 
 	case AttributeTypeDescriptor:
 		if debug {
-			println("att.handleReadReq: reading descriptor", attrHandle)
+			println("att.handleRead: reading descriptor", attrHandle)
 		}
 
 		c := a.findCharacteristic(attr.parent)
-		if c != nil && c.handler.ReadCCCD != nil {
-			cccd, err := c.handler.ReadCCCD()
-			if err != nil {
-				return a.sendError(handle, OpReadReq, attrHandle, ble.ErrAttReadNotPermitted)
-			}
-
-			binary.LittleEndian.PutUint16(response[pos:], cccd)
-			pos += 2
-
-			if err := a.hci.SendACLPacket(handle, CIDATT, response[:pos]); err != nil {
-				return err
-			}
-
-			return nil
+		if c == nil || c.handler.ReadCCCD == nil {
+			break
 		}
+
+		cccd, err := c.handler.ReadCCCD()
+		if err != nil {
+			return a.sendError(handle, opcode, attrHandle, ble.ErrAttReadNotPermitted)
+		}
+		binary.LittleEndian.PutUint16(response[1:], cccd)
+		value = response[1:3]
+		readable = true
 	}
 
-	return a.sendError(handle, OpReadReq, attrHandle, ble.ErrAttReadNotPermitted)
+	if !readable {
+		return a.sendError(handle, opcode, attrHandle, ble.ErrAttReadNotPermitted)
+	}
+	if offset > len(value) {
+		return a.sendError(handle, opcode, attrHandle, ble.ErrAttInvalidOffset)
+	}
+
+	n := 1 + copy(response[1:limit], value[offset:])
+
+	return a.hci.SendACLPacket(handle, CIDATT, response[:n])
 }
 
 func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
@@ -1197,12 +1268,17 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 	return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttWriteNotPermitted)
 }
 
-func (a *ATT) clearResponse(handle uint16) error {
-	cd, err := a.ConnectionData(handle)
-	if err != nil {
-		return err
+// startRequest marks a request as pending and clears the last response.
+func (a *ATT) startRequest(handle uint16) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cd, ok := a.connectionsData[handle]
+	if !ok {
+		return ErrATTUnknownConnection
 	}
 
+	cd.pending = true
 	cd.responded = false
 	cd.errored = false
 	cd.lastErrorOpcode = 0
@@ -1225,8 +1301,22 @@ func (a *ATT) waitUntilResponse(handle uint16) error {
 			return err
 		}
 
+		a.mu.Lock()
+		gone := a.connectionsData[handle] != cd
+		errored, responded, code := cd.errored, cd.responded, cd.lastErrorCode
+		a.mu.Unlock()
+
 		switch {
-		case cd.responded:
+		case gone:
+			return ErrATTUnknownConnection
+
+		case errored:
+			if code == ble.ErrAttNotFound {
+				return ErrATTAttributeNotFound
+			}
+			return ErrATTOp
+
+		case responded:
 			return nil
 
 		case time.Since(start) > a.hci.responseTimeout:
@@ -1238,23 +1328,21 @@ func (a *ATT) waitUntilResponse(handle uint16) error {
 	}
 }
 
+// Poll polls the HCI layer.
 func (a *ATT) Poll() error {
-	a.busy.Lock()
-	defer a.busy.Unlock()
-
-	if err := a.hci.Poll(); err != nil {
-		return err
-	}
-
-	return nil
+	return a.hci.Poll()
 }
 
 func (a *ATT) addConnection(handle uint16) error {
 	if debug {
 		println("att.addConnection:", handle)
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	a.connections = append(a.connections, handle)
 	a.connectionsData[handle] = &ConnectionData{
+		MTU:             DefaultMTU,
 		Services:        []Service{},
 		Characteristics: []Characteristic{},
 		Value:           []byte{},
@@ -1267,6 +1355,9 @@ func (a *ATT) removeConnection(handle uint16) error {
 	if debug {
 		println("att.removeConnection:", handle)
 	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
 	for i := range a.connections {
 		if a.connections[i] == handle {
@@ -1340,7 +1431,12 @@ func (a *ATT) findCharacteristic(hdl uint16) *Characteristic {
 	return nil
 }
 
+// ConnectionData returns the data of a connection. Read its fields only after
+// a request on it has returned.
 func (a *ATT) ConnectionData(handle uint16) (*ConnectionData, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	cd, ok := a.connectionsData[handle]
 	if !ok {
 		return nil, ErrATTUnknownConnection
@@ -1359,8 +1455,11 @@ type AttributeError struct {
 // LastError returns the most recent ATT Error Response on a connection, and
 // whether one has arrived.
 func (a *ATT) LastError(handle uint16) (AttributeError, bool) {
-	cd, err := a.ConnectionData(handle)
-	if err != nil {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cd, ok := a.connectionsData[handle]
+	if !ok {
 		return AttributeError{}, false
 	}
 

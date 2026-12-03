@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"sync"
 	"time"
 
 	"tinygo.org/x/bluetooth/ble"
@@ -27,6 +28,7 @@ const (
 
 	// OGFInfoParam
 	OCFReadLocalVersion = 0x0001
+	OCFReadBufferSize   = 0x0005
 	OCFReadBDAddr       = 0x0009
 
 	// OGFStatusParam
@@ -45,6 +47,7 @@ const (
 	OCFLECancelConn               = 0x000e
 	OCFLEConnUpdate               = 0x0013
 	OCFLEParamRequestReply        = 0x0020
+	OCFLESetDataLength            = 0x0022
 
 	leCommandEncrypt                  = 0x0017
 	leCommandRandom                   = 0x0018
@@ -65,6 +68,9 @@ const (
 	LEMetaGenerateDHKeyComplete          = 0x09
 	LEMetaEnhancedConnectionComplete     = 0x0A
 	LEMetaDirectAdvertisingReport        = 0x0B
+	LEMetaPHYUpdateComplete              = 0x0C
+	LEMetaExtendedAdvertisingReport      = 0x0D
+	LEMetaChannelSelectionAlgorithm      = 0x14
 
 	PacketCommand         = 0x01
 	PacketACLData         = 0x02
@@ -82,11 +88,25 @@ const (
 	EventLEMeta           = 0x3e
 
 	ReasonRemoteUserTerminated = 0x13
+	ReasonLowResources         = 0x14
+
+	// StatusConnectionLimitExceeded marks a link dropped for a full table.
+	// See Core v5.4 Vol 1 Part F section 2.9.
+	StatusConnectionLimitExceeded = 0x09
 )
 
 const (
 	hciACLLenPos = 4
 	hciEvtLenPos = 2
+
+	// The packet boundary flags of an ACL packet. See Core v5.4 Vol 4 Part E
+	// section 5.4.2.
+	aclFirstNonFlushable = 0x0000
+	aclContinuing        = 0x1000
+
+	// minACLLength is the smallest LE ACL data length a controller may
+	// report. See Core v5.4 Vol 6 Part B section 4.5.10.
+	minACLLength = 27
 
 	CIDATT       = 0x0004
 	bleCTL       = 0x0008
@@ -100,6 +120,9 @@ var (
 	ErrUnknown       = errors.New("bluetooth: HCI unknown error")
 	ErrInvalidPacket = errors.New("bluetooth: HCI invalid packet")
 	ErrHardware      = errors.New("bluetooth: HCI hardware error")
+	ErrDisconnected  = errors.New("bluetooth: HCI connection closed")
+	ErrCommandFailed = errors.New("bluetooth: HCI command failed")
+	ErrInvalidParam  = errors.New("bluetooth: HCI invalid parameter")
 )
 
 // AdvertisementReport is one LE Advertising Report. The advertisement data is
@@ -126,10 +149,57 @@ type ConnectionComplete struct {
 	Timeout     uint16
 }
 
-// Disconnection is a Disconnection Complete event.
-type Disconnection struct {
-	Handle uint16
-	Reason uint8
+// ConnectionEvent is a connection complete or a disconnection complete
+// event. The adapter reads them in the order they arrived.
+type ConnectionEvent struct {
+	ConnectionComplete
+
+	// Disconnected marks a Disconnection Complete event. Only Handle and
+	// Reason are set then.
+	Disconnected bool
+	Reason       uint8
+}
+
+// The sizes of the event queues. They are fixed arrays, so that queuing an
+// event does not allocate.
+const (
+	connEventQueueLen = 8
+	advQueueLen       = 8
+)
+
+// MaxConnections is the number of connections the host tracks at once.
+const MaxConnections = 4
+
+// MaxRxPayload is the largest L2CAP payload the host reassembles from ACL
+// fragments. It covers MaximumMTU for ATT and an MPS of up to 256 for a
+// credit based channel.
+const MaxRxPayload = 256
+
+// DataLength is the largest link layer payload and transmit time in each
+// direction of a connection.
+type DataLength struct {
+	MaxTxOctets uint16
+	MaxTxTime   uint16
+	MaxRxOctets uint16
+	MaxRxTime   uint16
+}
+
+// The data length limits. See Core v5.4 Vol 4 Part E section 7.8.33 and Vol 6
+// Part B section 4.5.10.
+const (
+	minDataLengthOctets = 0x001b
+	maxDataLengthOctets = 0x00fb
+	minDataLengthTime   = 0x0148
+	maxDataLengthTime   = 0x4290
+)
+
+// aclConn is the ACL state of one connection.
+type aclConn struct {
+	handle     uint16
+	pending    uint16
+	dataLength DataLength
+	rxLen      int
+	rx         [4 + MaxRxPayload]byte
 }
 
 type HCI struct {
@@ -137,26 +207,41 @@ type HCI struct {
 	att               *ATT
 	l2cap             *l2cap
 	buf               []byte
-	pos               int
 	end               int
+	pkt               []byte
 	writebuf          []byte
 	address           ble.MACAddress
 	cmdCompleteOpcode uint16
 	cmdCompleteStatus uint8
+	cmdWaitOpcode     uint16
+	cmdDone           bool
 	cmdResponse       []byte
+	cmdResp           [255]byte
 	scanning          bool
+	aclLen            uint16
 	maxPkt            uint16
 	pendingPkt        uint16
+	conns             [MaxConnections]aclConn
+	numConns          int
 
-	// The most recent event of each kind, read back with the accessors below.
-	// These are fields rather than callbacks because a callback for each event
-	// costs about 2 kB of flash on TinyGo.
-	advReport    AdvertisementReport
-	advReported  bool
-	connEvent    ConnectionComplete
-	connected    bool
-	disconnEvent Disconnection
-	disconnected bool
+	// pollMu lets one goroutine poll at a time. mu guards the read buffer,
+	// the buffer counts, the connection table, the queues and the command
+	// result. txMu guards the write buffer and keeps the fragments of a PDU
+	// together. cmdMu lets one command wait at a time. Only pollMu is held
+	// while a packet is handled.
+	pollMu sync.Mutex
+	mu     sync.Mutex
+	txMu   sync.Mutex
+	cmdMu  sync.Mutex
+
+	// Queues rather than callbacks, because a callback for each event costs
+	// about 2 kB of flash on TinyGo, and a callback would run inside Poll.
+	connEvents    [connEventQueueLen]ConnectionEvent
+	connEventHead int
+	connEventLen  int
+	advReports    [advQueueLen]AdvertisementReport
+	advHead       int
+	advLen        int
 
 	eventHandler   func(event uint8, params []byte) (bool, error)
 	leEventHandler func(subevent uint8, params []byte) (bool, error)
@@ -169,55 +254,67 @@ type HCI struct {
 	retryDelay      time.Duration
 }
 
-// Advertisement returns the most recent LE advertising report, and whether one
-// has arrived since the last call to ClearAdvertisement. The report is only
-// valid until the next poll.
-func (h *HCI) Advertisement() (*AdvertisementReport, bool) {
-	return &h.advReport, h.advReported
+// NextAdvertisement takes the oldest queued advertising report and copies it
+// into r. It returns false when the queue is empty. Reports that arrive while
+// the queue is full are dropped.
+func (h *HCI) NextAdvertisement(r *AdvertisementReport) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.advLen == 0 {
+		return false
+	}
+
+	*r = h.advReports[h.advHead]
+	h.advHead = (h.advHead + 1) % advQueueLen
+	h.advLen--
+
+	return true
 }
 
-// HasAdvertisement reports whether an advertising report has arrived since
-// the last call to ClearAdvertisement.
-func (h *HCI) HasAdvertisement() bool {
-	return h.advReported
+// NextConnectionEvent takes the oldest queued connection or disconnection
+// event. It returns false when the queue is empty.
+func (h *HCI) NextConnectionEvent() (ConnectionEvent, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.connEventLen == 0 {
+		return ConnectionEvent{}, false
+	}
+
+	ev := h.connEvents[h.connEventHead]
+	h.connEventHead = (h.connEventHead + 1) % connEventQueueLen
+	h.connEventLen--
+
+	return ev, true
 }
 
-// ClearAdvertisement discards the stored advertising report.
-func (h *HCI) ClearAdvertisement() {
-	h.advReport = AdvertisementReport{}
-	h.advReported = false
+// queueAdvertisement returns the next free report in the queue, or nil when
+// it is full. The caller holds mu.
+func (h *HCI) queueAdvertisement() *AdvertisementReport {
+	if h.advLen == advQueueLen {
+		return nil
+	}
+
+	r := &h.advReports[(h.advHead+h.advLen)%advQueueLen]
+	h.advLen++
+
+	return r
 }
 
-// HasConnection reports whether a connection complete event has arrived since
-// the last call to ClearConnection.
-func (h *HCI) HasConnection() bool {
-	return h.connected
-}
+func (h *HCI) queueConnectionEvent(ev ConnectionEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
-// HasDisconnection reports whether a disconnection event has arrived since the
-// last call to ClearConnection.
-func (h *HCI) HasDisconnection() bool {
-	return h.disconnected
-}
+	if h.connEventLen == connEventQueueLen {
+		if debug {
+			println("hci connection event queue full, dropping", ev.Handle)
+		}
+		return
+	}
 
-// Connection returns the most recent connection complete event, and whether
-// one has arrived since the last call to ClearConnection.
-func (h *HCI) Connection() (*ConnectionComplete, bool) {
-	return &h.connEvent, h.connected
-}
-
-// Disconnection returns the most recent Disconnection event, and whether one
-// has arrived since the last call to clearConnection.
-func (h *HCI) Disconnection() (*Disconnection, bool) {
-	return &h.disconnEvent, h.disconnected
-}
-
-// clearConnection discards the stored connection and Disconnection events.
-func (h *HCI) ClearConnection() {
-	h.connEvent = ConnectionComplete{}
-	h.connected = false
-	h.disconnEvent = Disconnection{}
-	h.disconnected = false
+	h.connEvents[(h.connEventHead+h.connEventLen)%connEventQueueLen] = ev
+	h.connEventLen++
 }
 
 // setEventHandler installs a handler for events that this package does not
@@ -257,16 +354,22 @@ func (h *HCI) Address() ble.MACAddress {
 	return h.address
 }
 
-// CommandResponse returns the return parameters of the most recent Command
-// Complete event, without the status byte. The slice points into the read
-// buffer and is only valid until the next poll.
+// CommandResponse returns the return parameters of the Command Complete event
+// for the last command that waited, without the status byte. It is valid until
+// the next command.
 func (h *HCI) CommandResponse() []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	return h.cmdResponse
 }
 
-// CommandStatus returns the status of the most recent Command Complete or
-// Command Status event.
+// CommandStatus returns the status of the Command Complete or Command Status
+// event for the last command that waited.
 func (h *HCI) CommandStatus() uint8 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	return h.cmdCompleteStatus
 }
 
@@ -274,7 +377,9 @@ func newHCI(t Transport) *HCI {
 	return &HCI{
 		transport:       t,
 		buf:             make([]byte, ReadBufferSize),
+		pkt:             make([]byte, MaxPacketSize),
 		writebuf:        make([]byte, 256),
+		aclLen:          minACLLength,
 		commandTimeout:  3 * time.Second,
 		responseTimeout: 10 * time.Second,
 		retryDelay:      5 * time.Millisecond,
@@ -313,181 +418,358 @@ func (h *HCI) Reset() error {
 	return h.SendCommand(OGFHostCtl<<10 | OCFReset)
 }
 
+// Poll reads from the transport and dispatches every complete packet. One
+// goroutine polls at a time. A packet handler must not wait for a command,
+// since that needs another poll.
 func (h *HCI) Poll() error {
-	h.transport.StartRead()
-	defer h.transport.EndRead()
+	h.pollMu.Lock()
+	defer h.pollMu.Unlock()
 
 	for {
-		// noRoom records that data is waiting but does not fit alongside what
-		// is already buffered.
-		noRoom := false
-
-		// perform read only if more data is available
-		if available := h.transport.Buffered(); available > 0 {
-			// Read in 4 byte aligned chunks. A packet oriented transport hands
-			// back a whole packet at a time and fails the read outright when it
-			// does not fit, so only read when there is room for all of it and
-			// leave the rest until the buffer has been drained.
-			aligned := alignUp4(available)
-			switch {
-			case h.end+aligned <= len(h.buf):
-				n, err := h.transport.Read(h.buf[h.end : h.end+aligned])
-				if err != nil {
-					return err
-				}
-				h.end += n
-			case h.end == 0:
-				// There is nothing to drain, so this can never be read.
-				if debug {
-					println("hci poll packet too large:", available)
-				}
-
-				return ErrInvalidPacket
-			default:
-				noRoom = true
-			}
-		}
-
-		if h.end == 0 {
-			return nil
-		}
-
-		// do processing
-		h.pos = h.end
-		done, err := h.processPacket()
-		switch {
-		case err == ErrInvalidPacket || err == ErrUnknown || err == ErrUnknownEvent:
-			if debug {
-				println("hci poll unknown packet:", err.Error(), hex.EncodeToString(h.buf[:h.pos]))
-			}
-
-			h.pos = 0
-			h.end = 0
-
-			time.Sleep(h.retryDelay)
-		case err != nil:
-			// some other error, so return
-			h.pos = 0
-			h.end = 0
-
+		h.mu.Lock()
+		pkt, err := h.nextPacket()
+		h.mu.Unlock()
+		if err != nil || pkt == nil {
 			return err
-		case done:
-			switch {
-			case h.end > h.pos:
-				// move remaining data to start of buffer
-				copy(h.buf[:], h.buf[h.pos:h.end])
-				h.end -= h.pos
-			default:
-				h.end = 0
+		}
+
+		switch err := h.dispatch(pkt); err {
+		case nil:
+		case ErrInvalidPacket, ErrUnknown, ErrUnknownEvent:
+			// A bad packet must not stop the caller's poll loop.
+			if debug {
+				println("hci poll bad packet:", err.Error(), hex.EncodeToString(pkt))
+			}
+		default:
+			return err
+		}
+	}
+}
+
+// nextPacket takes the first complete packet out of the read buffer, so that
+// a send that waits for a controller buffer can read more while the packet is
+// handled. It returns nil when there is no complete packet. The caller holds
+// mu.
+func (h *HCI) nextPacket() ([]byte, error) {
+	for {
+		noRoom, err := h.fill()
+		if err != nil {
+			return nil, err
+		}
+
+		n, err := packetLength(h.buf[:h.end])
+		switch {
+		case err != nil:
+			if debug {
+				println("hci poll unknown packet:", err.Error(), hex.EncodeToString(h.buf[:h.end]))
 			}
 
-			h.pos = 0
-			return nil
-		case noRoom:
+			h.end = 0
+			continue
+		case n == 0 && noRoom:
 			// The buffer holds an incomplete packet and there is no room left
 			// to read the rest of it, so it can never be completed.
 			if debug {
 				println("hci poll buffer overflow", hex.EncodeToString(h.buf[:h.end]))
 			}
-			h.pos = 0
-			h.end = 0
 
-			time.Sleep(h.retryDelay)
-		case h.transport.Buffered() == 0:
-			// Incomplete packet with nothing more to read for now. Keep it and
-			// pick up where we left off on the next poll.
-			return nil
+			h.end = 0
+			continue
+		case n == 0:
+			// Nothing complete yet. Keep what is here for the next poll.
+			return nil, nil
 		}
+
+		pkt := h.pkt[:n]
+		copy(pkt, h.buf[:n])
+		h.end = copy(h.buf, h.buf[n:h.end])
+
+		return pkt, nil
 	}
 }
 
-func (h *HCI) processPacket() (bool, error) {
-	switch h.buf[0] {
-	case PacketACLData:
-		if h.pos > hciACLLenPos {
-			pktlen := int(binary.LittleEndian.Uint16(h.buf[3:5]))
+// fill reads whatever the transport has, as long as it fits. It reports
+// whether data is waiting that does not fit. The caller holds mu.
+func (h *HCI) fill() (bool, error) {
+	h.transport.StartRead()
+	defer h.transport.EndRead()
 
-			// Total size of the packet, including the leading packet type
-			// byte. The length comes off the wire, so it may be larger than
-			// the read buffer can ever hold.
-			pktTotal := hciACLLenPos + pktlen + 1
-			if pktTotal > MaxPacketSize {
-				return true, ErrInvalidPacket
-			}
-
-			switch {
-			case h.end < pktTotal:
-				// need to read more data
-				return false, nil
-			case h.pos >= pktTotal:
-				if debug {
-					println("hci acl data recv:", h.pos, hex.EncodeToString(h.buf[:pktTotal]))
-				}
-
-				h.pos = pktTotal
-				return true, h.handleACLData(h.buf[1:h.pos])
-			}
+	for {
+		available := h.transport.Buffered()
+		if available == 0 {
+			return false, nil
 		}
 
-	case PacketEvent:
-		if h.pos > hciEvtLenPos {
-			pktlen := int(h.buf[hciEvtLenPos])
-
-			pktTotal := hciEvtLenPos + pktlen + 1
-			if pktTotal > MaxPacketSize {
-				return true, ErrInvalidPacket
+		// Read in 4 byte aligned chunks. A packet oriented transport hands
+		// back a whole packet at a time and fails the read outright when it
+		// does not fit, so only read when there is room for all of it and
+		// leave the rest until the buffer has been drained.
+		aligned := alignUp4(available)
+		switch {
+		case h.end+aligned <= len(h.buf):
+			n, err := h.transport.Read(h.buf[h.end : h.end+aligned])
+			if err != nil {
+				return false, err
 			}
-
-			switch {
-			case h.end < pktTotal:
-				// need to read more data
+			if n == 0 {
 				return false, nil
-			case h.pos >= pktTotal:
-				if debug {
-					println("hci event data recv:", h.pos, hex.EncodeToString(h.buf[:pktTotal]))
-				}
-
-				h.pos = pktTotal
-				return true, h.handleEventData(h.buf[1:h.pos])
 			}
-		}
-
-	case PacketSynchronousData:
-		// not supported by BLE, so ignore
-		if h.pos > 3 {
-			pktlen := int(h.buf[3])
+			h.end += n
+		case h.end == 0:
+			// There is nothing to drain, so this can never be read.
 			if debug {
-				println("hci synchronous data recv:", h.pos, pktlen, hex.EncodeToString(h.buf[:1+3+pktlen]))
+				println("hci poll packet too large:", available)
 			}
 
-			// move to next packet
-			h.pos = 1 + 3 + pktlen
-
+			return false, ErrInvalidPacket
+		default:
 			return true, nil
 		}
-
-	default:
-		if debug {
-			println("unknown packet data recv:", h.pos, h.end, hex.EncodeToString(h.buf[:h.pos]))
-		}
-		return true, ErrUnknown
 	}
-
-	return false, nil
 }
 
-func (h *HCI) ReadBdAddr() error {
-	if err := h.SendCommand(OGFInfoParam<<OGFCommandPos | OCFReadBDAddr); err != nil {
+// packetLength returns the length of the packet at the start of buf,
+// including the packet type byte, or 0 when buf does not hold all of it yet.
+func packetLength(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
+
+	var n int
+	switch buf[0] {
+	case PacketACLData:
+		if len(buf) <= hciACLLenPos {
+			return 0, nil
+		}
+		n = hciACLLenPos + 1 + int(binary.LittleEndian.Uint16(buf[3:5]))
+	case PacketEvent:
+		if len(buf) <= hciEvtLenPos {
+			return 0, nil
+		}
+		n = hciEvtLenPos + 1 + int(buf[hciEvtLenPos])
+	case PacketSynchronousData:
+		// Not used by BLE, so it is skipped.
+		if len(buf) <= 3 {
+			return 0, nil
+		}
+		n = 4 + int(buf[3])
+	default:
+		return 0, ErrUnknown
+	}
+
+	// The length comes off the wire, so it may be larger than the read
+	// buffer can ever hold.
+	if n > MaxPacketSize {
+		return 0, ErrInvalidPacket
+	}
+	if len(buf) < n {
+		return 0, nil
+	}
+
+	return n, nil
+}
+
+func (h *HCI) dispatch(pkt []byte) error {
+	switch pkt[0] {
+	case PacketACLData:
+		if debug {
+			println("hci acl data recv:", hex.EncodeToString(pkt))
+		}
+
+		return h.handleACLData(pkt[1:])
+	case PacketEvent:
+		if debug {
+			println("hci event data recv:", hex.EncodeToString(pkt))
+		}
+
+		return h.handleEventData(pkt[1:])
+	}
+
+	return nil
+}
+
+// pollCompleted reads what the transport has and handles the Number Of
+// Completed Packets events in it. Other packets stay for Poll. It never
+// dispatches, so a send can call it while a packet is being handled.
+func (h *HCI) pollCompleted() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	// When queued packets fill the buffer, a completion behind them waits
+	// until the send times out. Poll then drains them.
+	if _, err := h.fill(); err != nil {
 		return err
 	}
 
+	for pos := 0; pos < h.end; {
+		n, err := packetLength(h.buf[pos:h.end])
+		if err != nil || n == 0 {
+			// Poll deals with a bad packet.
+			return nil
+		}
+
+		if h.buf[pos] == PacketEvent && h.buf[pos+1] == EventNumCompPkts {
+			if err := h.releaseCompleted(h.buf[pos+1 : pos+n]); err != nil {
+				return err
+			}
+
+			copy(h.buf[pos:], h.buf[pos+n:h.end])
+			h.end -= n
+			continue
+		}
+
+		pos += n
+	}
+
+	return nil
+}
+
+// reserveBuffer waits until the controller has a free ACL buffer and counts
+// it as used by the connection. Number Of Completed Packets frees buffers.
+// See Core v5.4 Vol 4 Part E section 4.1.1.
+func (h *HCI) reserveBuffer(handle uint16, tracked bool) error {
+	start := time.Now()
+	for {
+		h.mu.Lock()
+		if tracked && h.findConn(handle) == nil {
+			// The connection dropped while the send waited.
+			h.mu.Unlock()
+			return ErrDisconnected
+		}
+		if h.maxPkt == 0 || h.pendingPkt < h.maxPkt {
+			h.pendingPkt++
+			if c := h.findConn(handle); c != nil {
+				c.pending++
+			}
+			h.mu.Unlock()
+
+			return nil
+		}
+		h.mu.Unlock()
+
+		if err := h.pollCompleted(); err != nil {
+			return err
+		}
+		if time.Since(start) > h.responseTimeout {
+			return ErrTimeout
+		}
+
+		time.Sleep(h.retryDelay)
+	}
+}
+
+// unreserveBuffer gives back a buffer that was reserved but not used.
+func (h *HCI) unreserveBuffer(handle uint16) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.pendingPkt -= min(1, h.pendingPkt)
+	if c := h.findConn(handle); c != nil {
+		c.pending -= min(1, c.pending)
+	}
+}
+
+// findConn returns the entry of a connection. The caller holds mu, or is the
+// poller, which is the only one that adds and removes entries.
+func (h *HCI) findConn(handle uint16) *aclConn {
+	for i := 0; i < h.numConns; i++ {
+		if h.conns[i].handle == handle {
+			return &h.conns[i]
+		}
+	}
+
+	return nil
+}
+
+// addConn tracks a connection. It returns false when the table is full.
+func (h *HCI) addConn(handle uint16) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.findConn(handle) != nil {
+		return true
+	}
+	if h.numConns == len(h.conns) {
+		return false
+	}
+
+	// Set the fields one by one. A composite literal of this size goes on the
+	// heap on TinyGo.
+	c := &h.conns[h.numConns]
+	c.handle = handle
+	c.pending = 0
+	c.dataLength = DataLength{
+		MaxTxOctets: minDataLengthOctets,
+		MaxTxTime:   minDataLengthTime,
+		MaxRxOctets: minDataLengthOctets,
+		MaxRxTime:   minDataLengthTime,
+	}
+	c.rxLen = 0
+	h.numConns++
+
+	return true
+}
+
+// removeConn forgets a connection. The controller frees the buffers of
+// packets that were still queued for it. See Core v5.4 Vol 4 Part E section
+// 4.1.1.
+func (h *HCI) removeConn(handle uint16) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.findConn(handle)
+	if c == nil {
+		return
+	}
+
+	h.pendingPkt -= min(c.pending, h.pendingPkt)
+
+	h.numConns--
+	*c = h.conns[h.numConns]
+	h.conns[h.numConns].handle = 0
+	h.conns[h.numConns].pending = 0
+	h.conns[h.numConns].rxLen = 0
+}
+
+// DataLength returns the data length of a connection, as last reported by a
+// Data Length Change event. It returns false for an unknown connection.
+func (h *HCI) DataLength(handle uint16) (DataLength, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if c := h.findConn(handle); c != nil {
+		return c.dataLength, true
+	}
+
+	return DataLength{}, false
+}
+
+// PendingPackets returns the number of ACL packets sent on a connection that
+// the controller has not yet completed.
+func (h *HCI) PendingPackets(handle uint16) uint16 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if c := h.findConn(handle); c != nil {
+		return c.pending
+	}
+
+	return 0
+}
+
+func (h *HCI) ReadBdAddr() error {
 	// The return parameter is the six byte address, least significant byte
 	// first, which is the order that MAC uses.
-	if len(h.cmdResponse) < 6 {
+	var resp [6]byte
+	_, n, err := h.sendCommand(OGFInfoParam<<OGFCommandPos|OCFReadBDAddr, nil, resp[:])
+	if err != nil {
+		return err
+	}
+	if n < len(resp) {
 		return ErrInvalidPacket
 	}
 
-	copy(h.address.MAC[:], h.cmdResponse[:6])
+	copy(h.address.MAC[:], resp[:])
 
 	return nil
 }
@@ -509,37 +791,80 @@ func (h *HCI) SetEventMask(eventMask uint64) error {
 	return h.SendCommandWithParams(OGFHostCtl<<OGFCommandPos|OCFSetEventMask, b[:])
 }
 
+// DefaultLEEventMask enables LE subevents 0x01 to 0x0A, PHY Update Complete
+// (bit 11), Extended Advertising Report (bit 12) and Channel Selection
+// Algorithm (bit 19). Bit n enables subevent n+1. See Core v5.4 Vol 4 Part E
+// section 7.8.1.
+const DefaultLEEventMask = 0x3ff | 1<<11 | 1<<12 | 1<<19
+
 func (h *HCI) SetLEEventMask(eventMask uint64) error {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], eventMask)
 	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|0x01, b[:])
 }
 
+// ReadLEBufferSize reads the size and number of the controller ACL buffers.
+// A controller without LE buffers of its own reports zero, and then shares
+// the buffers that Read Buffer Size reports. See Core v5.4 Vol 4 Part E
+// section 7.8.2.
 func (h *HCI) ReadLEBufferSize() error {
-	if err := h.SendCommand(OGFLECtrl<<OGFCommandPos | OCFLEReadBufferSize); err != nil {
+	// The return parameters are the packet length and the number of packets.
+	var resp [7]byte
+	_, n, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLEReadBufferSize, nil, resp[:])
+	if err != nil {
 		return err
 	}
-
-	// The return parameters are the packet length and the number of packets.
-	if len(h.cmdResponse) < 3 {
+	if n < 3 {
 		return ErrInvalidPacket
 	}
 
-	pktLen := binary.LittleEndian.Uint16(h.cmdResponse[0:])
-	h.maxPkt = uint16(h.cmdResponse[2])
+	pktLen := binary.LittleEndian.Uint16(resp[0:])
+	maxPkt := uint16(resp[2])
 
-	// pkt len must be at least 27 bytes
-	if pktLen < 27 {
-		pktLen = 27
+	if pktLen == 0 || maxPkt == 0 {
+		_, n, err := h.sendCommand(OGFInfoParam<<OGFCommandPos|OCFReadBufferSize, nil, resp[:])
+		if err != nil {
+			return err
+		}
+		if n < 7 {
+			return ErrInvalidPacket
+		}
+
+		pktLen = binary.LittleEndian.Uint16(resp[0:])
+		maxPkt = binary.LittleEndian.Uint16(resp[3:])
 	}
 
-	// The response buffers are sized for MaximumMTU, so a controller that
-	// offers more than that must not raise the MTU above it.
-	if pktLen > MaximumMTU {
-		pktLen = MaximumMTU
+	h.setBufferSize(pktLen, maxPkt)
+
+	return nil
+}
+
+func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
+	if pktLen < minACLLength {
+		pktLen = minACLLength
 	}
 
-	return h.att.SetMaxMTU(pktLen)
+	// A fragment has to fit in the write buffer after the 5 byte header.
+	if limit := uint16(len(h.writebuf) - 5); pktLen > limit {
+		pktLen = limit
+	}
+
+	h.txMu.Lock()
+	h.aclLen = pktLen
+	h.txMu.Unlock()
+
+	h.mu.Lock()
+	h.maxPkt = maxPkt
+	h.mu.Unlock()
+}
+
+// ACLDataLength returns the largest ACL fragment that is sent to the
+// controller.
+func (h *HCI) ACLDataLength() uint16 {
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	return h.aclLen
 }
 
 func (h *HCI) LESetScanEnable(enabled, duplicates bool) error {
@@ -629,7 +954,15 @@ func (h *HCI) LECreateConn(interval, window uint16,
 	binary.LittleEndian.PutUint16(b[21:], minCeLength)
 	binary.LittleEndian.PutUint16(b[23:], maxCeLength)
 
-	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|OCFLECreateConn, b[:])
+	status, _, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLECreateConn, b[:], nil)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return ErrCommandFailed
+	}
+
+	return nil
 }
 
 func (h *HCI) LECancelConn() error {
@@ -651,6 +984,31 @@ func (h *HCI) LEConnUpdate(handle uint16, minInterval, maxInterval,
 	return h.SendCommandWithParams(OGFLECtrl<<OGFCommandPos|OCFLEConnUpdate, b[:])
 }
 
+// LESetDataLength suggests the largest link layer payload and transmit time
+// for a connection. The controller reports the outcome with a Data Length
+// Change event. See Core v5.4 Vol 4 Part E section 7.8.33.
+func (h *HCI) LESetDataLength(handle, txOctets, txTime uint16) error {
+	if txOctets < minDataLengthOctets || txOctets > maxDataLengthOctets ||
+		txTime < minDataLengthTime || txTime > maxDataLengthTime {
+		return ErrInvalidParam
+	}
+
+	var b [6]byte
+	binary.LittleEndian.PutUint16(b[0:], handle)
+	binary.LittleEndian.PutUint16(b[2:], txOctets)
+	binary.LittleEndian.PutUint16(b[4:], txTime)
+
+	status, _, err := h.sendCommand(OGFLECtrl<<OGFCommandPos|OCFLESetDataLength, b[:], nil)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return ErrCommandFailed
+	}
+
+	return nil
+}
+
 func (h *HCI) Disconnect(handle uint16) error {
 	var b [3]byte
 	binary.LittleEndian.PutUint16(b[0:], handle)
@@ -659,79 +1017,142 @@ func (h *HCI) Disconnect(handle uint16) error {
 	return h.SendCommandWithParams(OGFLinkCtl<<OGFCommandPos|OCFDisconnect, b[:])
 }
 
+// disconnectWithoutResponse drops a connection from inside a packet handler,
+// which cannot wait for the command to complete.
+func (h *HCI) disconnectWithoutResponse(handle uint16, reason uint8) error {
+	var b [3]byte
+	binary.LittleEndian.PutUint16(b[0:], handle)
+	b[2] = reason
+
+	return h.SendWithoutResponse(OGFLinkCtl<<OGFCommandPos|OCFDisconnect, b[:])
+}
+
 func (h *HCI) SendCommand(opcode uint16) error {
 	return h.SendCommandWithParams(opcode, []byte{})
 }
 
 func (h *HCI) SendCommandWithParams(opcode uint16, params []byte) error {
+	_, _, err := h.sendCommand(opcode, params, nil)
+	return err
+}
+
+// sendCommand sends a command and waits for it to complete. It copies the
+// result while it still owns the command, so a later command cannot change it.
+func (h *HCI) sendCommand(opcode uint16, params, resp []byte) (status uint8, n int, err error) {
 	if debug {
 		println("hci send command", opcode, hex.EncodeToString(params))
 	}
 
-	h.writebuf[0] = PacketCommand
-	binary.LittleEndian.PutUint16(h.writebuf[1:], opcode)
-	h.writebuf[3] = byte(len(params))
-	copy(h.writebuf[4:], params)
+	h.cmdMu.Lock()
+	defer h.cmdMu.Unlock()
 
-	if _, err := h.write(h.writebuf[:4+len(params)]); err != nil {
-		return err
+	h.mu.Lock()
+	h.cmdWaitOpcode = opcode
+	h.cmdDone = false
+	h.cmdCompleteStatus = 0xff
+	h.cmdResponse = h.cmdResp[:0]
+	h.mu.Unlock()
+
+	if err := h.writeCommand(opcode, params); err != nil {
+		return 0, 0, err
 	}
 
-	h.cmdCompleteOpcode = 0xffff
-	h.cmdCompleteStatus = 0xff
-
 	start := time.Now()
-	for h.cmdCompleteOpcode != opcode {
+	for {
+		h.mu.Lock()
+		if h.cmdDone {
+			status, n = h.cmdCompleteStatus, copy(resp, h.cmdResponse)
+			h.mu.Unlock()
+			return status, n, nil
+		}
+		h.mu.Unlock()
+
 		if err := h.Poll(); err != nil {
-			return err
+			return 0, 0, err
 		}
 
 		if time.Since(start) > h.commandTimeout {
-			return ErrTimeout
+			return 0, 0, ErrTimeout
 		}
 	}
-
-	return nil
 }
 
+// SendWithoutResponse sends a command and does not wait for it to complete.
+// A packet handler can use it.
 func (h *HCI) SendWithoutResponse(opcode uint16, params []byte) error {
 	if debug {
 		println("hci send without response command", opcode, hex.EncodeToString(params))
 	}
 
+	return h.writeCommand(opcode, params)
+}
+
+func (h *HCI) writeCommand(opcode uint16, params []byte) error {
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
 	h.writebuf[0] = PacketCommand
 	binary.LittleEndian.PutUint16(h.writebuf[1:], opcode)
 	h.writebuf[3] = byte(len(params))
 	copy(h.writebuf[4:], params)
 
-	if _, err := h.write(h.writebuf[:4+len(params)]); err != nil {
-		return err
-	}
+	_, err := h.write(h.writebuf[:4+len(params)])
 
-	h.cmdCompleteOpcode = 0xffff
-	h.cmdCompleteStatus = 0xff
-
-	return nil
+	return err
 }
 
+// SendACLPacket sends an L2CAP PDU on a connection. A PDU larger than the
+// controller ACL data length goes out in fragments. See Core v5.4 Vol 4 Part E
+// section 5.4.2.
 func (h *HCI) SendACLPacket(handle, cid uint16, data []byte) error {
-	h.writebuf[0] = PacketACLData
-	binary.LittleEndian.PutUint16(h.writebuf[1:], handle)
-	binary.LittleEndian.PutUint16(h.writebuf[3:], uint16(len(data)+4))
-	binary.LittleEndian.PutUint16(h.writebuf[5:], uint16(len(data)))
-	binary.LittleEndian.PutUint16(h.writebuf[7:], cid)
-
-	copy(h.writebuf[9:], data)
-
-	if debug {
-		println("hci send acl data", handle, cid, hex.EncodeToString(h.writebuf[:9+len(data)]))
+	if len(data) > 0xffff-4 {
+		return errInvalidPayloadLength
 	}
 
-	if _, err := h.write(h.writebuf[:9+len(data)]); err != nil {
-		return err
-	}
+	var hdr [4]byte
+	binary.LittleEndian.PutUint16(hdr[0:], uint16(len(data)))
+	binary.LittleEndian.PutUint16(hdr[2:], cid)
 
-	h.pendingPkt++
+	// The fragments of one PDU must not mix with those of another.
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	h.mu.Lock()
+	tracked := h.findConn(handle) != nil
+	h.mu.Unlock()
+
+	total := len(hdr) + len(data)
+	flags := uint16(aclFirstNonFlushable)
+	for sent := 0; sent < total; {
+		n := min(total-sent, int(h.aclLen))
+
+		h.writebuf[0] = PacketACLData
+		binary.LittleEndian.PutUint16(h.writebuf[1:], handle&0x0fff|flags)
+		binary.LittleEndian.PutUint16(h.writebuf[3:], uint16(n))
+
+		p := h.writebuf[5 : 5+n]
+		c := 0
+		if sent < len(hdr) {
+			c = copy(p, hdr[sent:])
+		}
+		copy(p[c:], data[sent+c-len(hdr):])
+
+		if debug {
+			println("hci send acl data", handle, cid, hex.EncodeToString(h.writebuf[:5+n]))
+		}
+
+		if err := h.reserveBuffer(handle, tracked); err != nil {
+			return err
+		}
+
+		if _, err := h.write(h.writebuf[:5+n]); err != nil {
+			h.unreserveBuffer(handle)
+			return err
+		}
+
+		sent += n
+		flags = aclContinuing
+	}
 
 	return nil
 }
@@ -740,63 +1161,107 @@ func (h *HCI) write(buf []byte) (int, error) {
 	return h.transport.Write(buf)
 }
 
-type aclDataHeader struct {
-	handle uint16
-	dlen   uint16
-	len    uint16
-	cid    uint16
+// handleACLData reassembles L2CAP PDUs from ACL fragments. A start fragment
+// carries the L2CAP length and continuations append to it. See Core v5.4 Vol 4
+// Part E section 5.4.2 and Vol 3 Part A section 7.2.
+func (h *HCI) handleACLData(buf []byte) error {
+	if len(buf) < 4 {
+		return ErrInvalidPacket
+	}
+
+	hdr := binary.LittleEndian.Uint16(buf[0:])
+	handle := hdr & 0x0fff
+	dlen := int(binary.LittleEndian.Uint16(buf[2:]))
+	if 4+dlen > len(buf) {
+		if debug {
+			println("invalid acl payload length", dlen, len(buf))
+		}
+		return ErrInvalidPacket
+	}
+	data := buf[4 : 4+dlen]
+
+	c := h.findConn(handle)
+
+	if hdr&0x3000 == aclContinuing {
+		if c == nil || c.rxLen == 0 {
+			if debug {
+				println("acl continuation without a start", handle)
+			}
+			return ErrInvalidPacket
+		}
+		if c.rxLen+len(data) > len(c.rx) {
+			c.rxLen = 0
+			return ErrInvalidPacket
+		}
+
+		c.rxLen += copy(c.rx[c.rxLen:], data)
+
+		return h.rxComplete(c)
+	}
+
+	// A start fragment drops any partial PDU before it.
+	if c != nil {
+		c.rxLen = 0
+	}
+
+	if len(data) >= 4 {
+		n := 4 + int(binary.LittleEndian.Uint16(data[0:]))
+		switch {
+		case len(data) == n:
+			return h.handleL2CAP(handle, data)
+		case len(data) > n:
+			return ErrInvalidPacket
+		}
+	}
+
+	if c == nil || len(data) > len(c.rx) {
+		return ErrInvalidPacket
+	}
+
+	c.rxLen = copy(c.rx[:], data)
+
+	return h.rxComplete(c)
 }
 
-func (h *HCI) handleACLData(buf []byte) error {
-	// The ACL header is 4 bytes, followed by a 4 byte L2CAP header.
-	if len(buf) < 8 {
-		return ErrInvalidPacket
+// rxComplete hands the PDU of a connection up once all of it has arrived.
+func (h *HCI) rxComplete(c *aclConn) error {
+	if c.rxLen < 4 {
+		return nil
 	}
 
-	aclHdr := aclDataHeader{
-		handle: binary.LittleEndian.Uint16(buf[0:]),
-		dlen:   binary.LittleEndian.Uint16(buf[2:]),
-		len:    binary.LittleEndian.Uint16(buf[4:]),
-		cid:    binary.LittleEndian.Uint16(buf[6:]),
-	}
-
-	aclFlags := (aclHdr.handle & 0xf000) >> 12
-	if aclHdr.dlen < 4 || aclHdr.dlen-4 != aclHdr.len {
-		return errors.New("fragmented packet")
-	}
-
-	// The L2CAP length comes off the wire, so check the payload is really
-	// present rather than trusting it. Computed as an int, since the uint16
-	// arithmetic would wrap around.
-	end := 8 + int(aclHdr.len)
-	if end > len(buf) {
+	n := 4 + int(binary.LittleEndian.Uint16(c.rx[0:]))
+	switch {
+	case n > len(c.rx), c.rxLen > n:
 		if debug {
-			println("invalid acl payload length", aclHdr.len, len(buf))
+			println("acl reassembly overflow", c.handle, n, c.rxLen)
 		}
+		c.rxLen = 0
 		return ErrInvalidPacket
+	case c.rxLen < n:
+		return nil
 	}
 
-	switch aclHdr.cid {
+	c.rxLen = 0
+
+	return h.handleL2CAP(c.handle, c.rx[:n])
+}
+
+// handleL2CAP routes a whole L2CAP PDU, header included, by its channel.
+func (h *HCI) handleL2CAP(handle uint16, pdu []byte) error {
+	cid := binary.LittleEndian.Uint16(pdu[2:])
+
+	switch cid {
 	case CIDATT:
-		if aclFlags == 0x01 {
-			// TODO: use buffered packet
-			if debug {
-				println("WARNING: att.handleACLData needs buffered packet")
-			}
-			return h.att.handleData(aclHdr.handle&0x0fff, buf[8:end])
-		} else {
-			return h.att.handleData(aclHdr.handle&0x0fff, buf[8:end])
-		}
+		return h.att.handleData(handle, pdu[4:])
 	case CIDSignaling:
 		if debug {
-			println("signaling cid", aclHdr.cid, hex.EncodeToString(buf))
+			println("signaling cid", cid, hex.EncodeToString(pdu))
 		}
 
-		return h.l2cap.handleData(aclHdr.handle&0x0fff, buf[8:end])
-
+		return h.l2cap.handleData(handle, pdu[4:])
 	default:
 		if debug {
-			println("unknown acl data cid", aclHdr.cid)
+			println("unknown acl data cid", cid)
 		}
 	}
 
@@ -823,16 +1288,18 @@ func (h *HCI) handleEventData(buf []byte) error {
 		}
 
 		handle := binary.LittleEndian.Uint16(buf[3:])
+		h.removeConn(handle)
 		h.att.removeConnection(handle)
 		h.l2cap.removeConnection(handle)
 
-		h.disconnEvent = Disconnection{Handle: handle}
+		ev := ConnectionEvent{Disconnected: true}
+		ev.Handle = handle
 		// The reason follows the handle. A well formed event always carries
 		// it, but the length comes off the wire.
 		if len(buf) > 5 {
-			h.disconnEvent.Reason = buf[5]
+			ev.Reason = buf[5]
 		}
-		h.disconnected = true
+		h.queueConnectionEvent(ev)
 
 		return h.LESetAdvertiseEnable(true)
 
@@ -846,20 +1313,25 @@ func (h *HCI) handleEventData(buf []byte) error {
 			return ErrInvalidPacket
 		}
 
-		h.cmdCompleteOpcode = binary.LittleEndian.Uint16(buf[3:])
-		h.cmdCompleteStatus = buf[5]
-
 		// The event parameters are the number of allowed command packets, the
 		// opcode and the status, followed by the return parameters of the
-		// command. Keep only the return parameters.
-		if plen > 4 {
-			h.cmdResponse = buf[6 : plen+2]
-		} else {
-			h.cmdResponse = buf[:0]
+		// command. Keep a copy of the return parameters, since the packet
+		// buffer is reused by the next poll.
+		h.mu.Lock()
+		h.cmdCompleteOpcode = binary.LittleEndian.Uint16(buf[3:])
+		if h.cmdCompleteOpcode == h.cmdWaitOpcode && !h.cmdDone {
+			h.cmdDone = true
+			h.cmdCompleteStatus = buf[5]
+			n := 0
+			if plen > 4 {
+				n = copy(h.cmdResp[:], buf[6:plen+2])
+			}
+			h.cmdResponse = h.cmdResp[:n]
 		}
+		h.mu.Unlock()
 
 		if debug {
-			println("EventCmdComplete", h.cmdCompleteOpcode, h.cmdCompleteStatus)
+			println("EventCmdComplete", binary.LittleEndian.Uint16(buf[3:]), buf[5])
 		}
 
 		return nil
@@ -869,49 +1341,23 @@ func (h *HCI) handleEventData(buf []byte) error {
 			return ErrInvalidPacket
 		}
 
-		h.cmdCompleteStatus = buf[2]
+		h.mu.Lock()
 		h.cmdCompleteOpcode = binary.LittleEndian.Uint16(buf[4:])
-		if debug {
-			println("EventCmdStatus", h.cmdCompleteOpcode, h.cmdCompleteOpcode, h.cmdCompleteStatus)
+		if h.cmdCompleteOpcode == h.cmdWaitOpcode && !h.cmdDone {
+			h.cmdDone = true
+			h.cmdCompleteStatus = buf[2]
+			h.cmdResponse = h.cmdResp[:0]
 		}
+		h.mu.Unlock()
 
-		h.cmdResponse = buf[:0]
+		if debug {
+			println("EventCmdStatus", binary.LittleEndian.Uint16(buf[4:]), buf[2])
+		}
 
 		return nil
 
 	case EventNumCompPkts:
-		if debug {
-			println("EventNumCompPkts", hex.EncodeToString(buf))
-		}
-		if len(buf) < 3 {
-			return ErrInvalidPacket
-		}
-
-		// count of handles
-		c := buf[2]
-		pkts := uint16(0)
-
-		// The handle count comes off the wire, so make sure the event is
-		// actually long enough to hold that many entries.
-		if 5+(int(c)-1)*4+2 > len(buf) {
-			return ErrInvalidPacket
-		}
-
-		for i := byte(0); i < c; i++ {
-			pkts += binary.LittleEndian.Uint16(buf[5+int(i)*4:])
-		}
-
-		if pkts > 0 && h.pendingPkt > pkts {
-			h.pendingPkt -= pkts
-		} else {
-			h.pendingPkt = 0
-		}
-
-		if debug {
-			println("EventNumCompPkts", pkts, h.pendingPkt)
-		}
-
-		return nil
+		return h.handleNumCompPkts(buf)
 
 	case EventLEMeta:
 		if debug {
@@ -946,27 +1392,41 @@ func (h *HCI) handleEventData(buf []byte) error {
 				return ErrInvalidPacket
 			}
 
-			h.connEvent = ConnectionComplete{
-				Status:      buf[3],
-				Handle:      binary.LittleEndian.Uint16(buf[4:]),
-				Role:        buf[6],
-				AddressType: buf[7],
-			}
-			copy(h.connEvent.Address[0:], buf[8:14])
+			var ev ConnectionEvent
+			ev.Status = buf[3]
+			ev.Handle = binary.LittleEndian.Uint16(buf[4:]) & 0x0fff
+			ev.Role = buf[6]
+			ev.AddressType = buf[7]
+			copy(ev.Address[0:], buf[8:14])
 
 			switch buf[2] {
 			case LEMetaConnComplete:
-				h.connEvent.Interval = binary.LittleEndian.Uint16(buf[14:])
-				h.connEvent.Timeout = binary.LittleEndian.Uint16(buf[18:])
+				ev.Interval = binary.LittleEndian.Uint16(buf[14:])
+				ev.Timeout = binary.LittleEndian.Uint16(buf[18:])
 			case LEMetaEnhancedConnectionComplete:
-				h.connEvent.Interval = binary.LittleEndian.Uint16(buf[26:])
-				h.connEvent.Timeout = binary.LittleEndian.Uint16(buf[30:])
+				ev.Interval = binary.LittleEndian.Uint16(buf[26:])
+				ev.Timeout = binary.LittleEndian.Uint16(buf[30:])
 			}
-			h.connected = true
 
-			h.att.addConnection(h.connEvent.Handle)
-			if err := h.l2cap.addConnection(h.connEvent.Handle, h.connEvent.Role,
-				h.connEvent.Interval, h.connEvent.Timeout); err != nil {
+			// A failed connection, such as a cancelled LE Create Connection,
+			// has no handle to track.
+			if ev.Status == 0 {
+				if !h.addConn(ev.Handle) {
+					// The table is full, so drop the link and report it as
+					// failed. See Core v5.4 Vol 4 Part E section 7.1.6.
+					ev.Status = StatusConnectionLimitExceeded
+					h.queueConnectionEvent(ev)
+
+					return h.disconnectWithoutResponse(ev.Handle, ReasonLowResources)
+				}
+				h.att.addConnection(ev.Handle)
+			}
+			h.queueConnectionEvent(ev)
+
+			if ev.Status != 0 {
+				return nil
+			}
+			if err := h.l2cap.addConnection(ev.Handle, ev.Role, ev.Interval, ev.Timeout); err != nil {
 				return err
 			}
 
@@ -995,24 +1455,26 @@ func (h *HCI) handleEventData(buf []byte) error {
 				return ErrInvalidPacket
 			}
 
-			h.advReport = AdvertisementReport{
-				NumReports:  buf[3],
-				Type:        buf[4],
-				AddressType: buf[5],
-				DataLen:     eirLength,
-			}
-			copy(h.advReport.Address[0:], buf[6:12])
-			copy(h.advReport.Data[0:eirLength], buf[13:13+eirLength])
+			h.mu.Lock()
+			if r := h.queueAdvertisement(); r != nil {
+				*r = AdvertisementReport{
+					NumReports:  buf[3],
+					Type:        buf[4],
+					AddressType: buf[5],
+					DataLen:     eirLength,
+				}
+				copy(r.Address[0:], buf[6:12])
+				copy(r.Data[0:eirLength], buf[13:13+eirLength])
 
-			// TODO: handle multiple reports
-			if h.advReport.NumReports == 0x01 {
-				h.advReport.RSSI = int8(buf[13+int(eirLength)])
+				// TODO: handle multiple reports
+				if r.NumReports == 0x01 {
+					r.RSSI = int8(buf[13+int(eirLength)])
+				}
 			}
-			h.advReported = true
+			h.mu.Unlock()
 
 			if debug {
-				println("LEMetaAdvertisingReport", plen, h.advReport.NumReports,
-					h.advReport.Type, h.advReport.AddressType, h.advReport.DataLen)
+				println("LEMetaAdvertisingReport", plen, buf[3], buf[4], buf[5], eirLength)
 			}
 
 			return nil
@@ -1063,10 +1525,38 @@ func (h *HCI) handleEventData(buf []byte) error {
 				println("LEMetaGenerateDHKeyComplete")
 			}
 
+		case LEMetaPHYUpdateComplete, LEMetaExtendedAdvertisingReport, LEMetaChannelSelectionAlgorithm:
+			// Enabled by DefaultLEEventMask but not used yet. They go to the
+			// handler if there is one, and are not an error otherwise.
+			if h.leEventHandler != nil {
+				if _, err := h.leEventHandler(buf[2], buf[3:]); err != nil {
+					return err
+				}
+			}
+
 		case LEMetaDataLengthChange:
 			if debug {
-				println("LEMetaDataLengthChange")
+				println("LEMetaDataLengthChange", hex.EncodeToString(buf))
 			}
+
+			// The handle and four lengths. See Core v5.4 Vol 4 Part E
+			// section 7.7.65.7.
+			if len(buf) < 13 {
+				return ErrInvalidPacket
+			}
+
+			handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+
+			h.mu.Lock()
+			if c := h.findConn(handle); c != nil {
+				c.dataLength = DataLength{
+					MaxTxOctets: binary.LittleEndian.Uint16(buf[5:]),
+					MaxTxTime:   binary.LittleEndian.Uint16(buf[7:]),
+					MaxRxOctets: binary.LittleEndian.Uint16(buf[9:]),
+					MaxRxTime:   binary.LittleEndian.Uint16(buf[11:]),
+				}
+			}
+			h.mu.Unlock()
 
 		default:
 			if debug {
@@ -1102,6 +1592,47 @@ func (h *HCI) handleEventData(buf []byte) error {
 				return nil
 			}
 		}
+	}
+
+	return nil
+}
+
+func (h *HCI) handleNumCompPkts(buf []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.releaseCompleted(buf)
+}
+
+// releaseCompleted applies a Number Of Completed Packets event. The caller
+// holds mu.
+func (h *HCI) releaseCompleted(buf []byte) error {
+	if debug {
+		println("EventNumCompPkts", hex.EncodeToString(buf))
+	}
+	if len(buf) < 3 {
+		return ErrInvalidPacket
+	}
+
+	// The handle count comes off the wire, so make sure the event is actually
+	// long enough to hold that many entries.
+	c := int(buf[2])
+	if 3+c*4 > len(buf) {
+		return ErrInvalidPacket
+	}
+
+	for i := 0; i < c; i++ {
+		handle := binary.LittleEndian.Uint16(buf[3+i*4:]) & 0x0fff
+		n := binary.LittleEndian.Uint16(buf[5+i*4:])
+
+		if conn := h.findConn(handle); conn != nil {
+			conn.pending -= min(n, conn.pending)
+		}
+		h.pendingPkt -= min(n, h.pendingPkt)
+	}
+
+	if debug {
+		println("EventNumCompPkts", h.pendingPkt)
 	}
 
 	return nil

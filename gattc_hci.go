@@ -364,7 +364,7 @@ func (c DeviceCharacteristic) GetMTU() (uint16, error) {
 		return 0, err
 	}
 
-	c.service.device.mtu = c.service.device.adapter.att.MTU()
+	c.service.device.mtu = c.service.device.adapter.att.MTU(c.service.device.handle)
 
 	return c.service.device.mtu, nil
 }

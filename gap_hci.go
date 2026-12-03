@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"tinygo.org/x/bluetooth/hci"
 )
 
 const defaultMTU = 23
 
 var (
-	ErrConnect = errors.New("bluetooth: could not connect")
+	ErrConnect    = errors.New("bluetooth: could not connect")
+	errConnecting = errors.New("bluetooth: a connection attempt is already in progress")
 )
 
 const (
@@ -61,93 +64,11 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 
 	lastUpdate := time.Now().UnixNano()
 
+	// The event loop queues the reports. The callback runs here, so that it
+	// can call StopScan or other commands.
+	var rep hci.AdvertisementReport
 	for {
-		if err := a.hci.Poll(); err != nil {
-			return err
-		}
-
-		switch {
-		case a.hci.HasAdvertisement():
-			rep, _ := a.hci.Advertisement()
-
-			adf := AdvertisementFields{}
-			if rep.DataLen > 31 {
-				if debug {
-					println("eirLength too long")
-				}
-
-				a.hci.ClearAdvertisement()
-				continue
-			}
-
-			rp := rawAdvertisementPayload{len: rep.DataLen}
-			copy(rp.data[:], rep.Data[:rep.DataLen])
-			if rp.LocalName() != "" {
-				adf.LocalName = rp.LocalName()
-			}
-
-			// Complete List of 16-bit Service Class UUIDs
-			if b := rp.findField(0x03); len(b) > 0 {
-				for i := 0; i < len(b)/2; i++ {
-					uuid := uint16(b[i*2]) | (uint16(b[i*2+1]) << 8)
-					adf.ServiceUUIDs = append(adf.ServiceUUIDs, New16BitUUID(uuid))
-				}
-			}
-			// Incomplete List of 16-bit Service Class UUIDs
-			if b := rp.findField(0x02); len(b) > 0 {
-				for i := 0; i < len(b)/2; i++ {
-					uuid := uint16(b[i*2]) | (uint16(b[i*2+1]) << 8)
-					adf.ServiceUUIDs = append(adf.ServiceUUIDs, New16BitUUID(uuid))
-				}
-			}
-
-			// Complete List of 128-bit Service Class UUIDs
-			if b := rp.findField(0x07); len(b) > 0 {
-				for i := 0; i < len(b)/16; i++ {
-					var uuid [16]byte
-					copy(uuid[:], b[i*16:i*16+16])
-					adf.ServiceUUIDs = append(adf.ServiceUUIDs, NewUUID(uuid))
-				}
-			}
-
-			// Incomplete List of 128-bit Service Class UUIDs
-			if b := rp.findField(0x06); len(b) > 0 {
-				for i := 0; i < len(b)/16; i++ {
-					var uuid [16]byte
-					copy(uuid[:], b[i*16:i*16+16])
-					adf.ServiceUUIDs = append(adf.ServiceUUIDs, NewUUID(uuid))
-				}
-			}
-
-			// service data
-			sd := rp.ServiceData()
-			if len(sd) > 0 {
-				adf.ServiceData = append(adf.ServiceData, sd...)
-			}
-
-			// manufacturer data
-			md := rp.ManufacturerData()
-			if len(md) > 0 {
-				adf.ManufacturerData = append(adf.ManufacturerData, md...)
-			}
-
-			random := rep.AddressType == GAPAddressTypeRandomStatic
-
-			callback(a, ScanResult{
-				Address: Address{
-					NewMACAddress(makeAddress(rep.Address), random),
-				},
-				RSSI:     int16(rep.RSSI),
-				Directed: rep.Type == 0x01,
-				AdvertisementPayload: &advertisementFields{
-					AdvertisementFields: adf,
-				},
-			})
-
-			a.hci.ClearAdvertisement()
-			time.Sleep(5 * time.Millisecond)
-
-		default:
+		if !a.hci.NextAdvertisement(&rep) {
 			if !a.scanning {
 				return nil
 			}
@@ -158,10 +79,81 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 			}
 
 			time.Sleep(5 * time.Millisecond)
+			continue
 		}
-	}
 
-	return nil
+		adf := AdvertisementFields{}
+		if rep.DataLen > 31 {
+			if debug {
+				println("eirLength too long")
+			}
+			continue
+		}
+
+		rp := rawAdvertisementPayload{len: rep.DataLen}
+		copy(rp.data[:], rep.Data[:rep.DataLen])
+		if rp.LocalName() != "" {
+			adf.LocalName = rp.LocalName()
+		}
+
+		// Complete List of 16-bit Service Class UUIDs
+		if b := rp.findField(0x03); len(b) > 0 {
+			for i := 0; i < len(b)/2; i++ {
+				uuid := uint16(b[i*2]) | (uint16(b[i*2+1]) << 8)
+				adf.ServiceUUIDs = append(adf.ServiceUUIDs, New16BitUUID(uuid))
+			}
+		}
+		// Incomplete List of 16-bit Service Class UUIDs
+		if b := rp.findField(0x02); len(b) > 0 {
+			for i := 0; i < len(b)/2; i++ {
+				uuid := uint16(b[i*2]) | (uint16(b[i*2+1]) << 8)
+				adf.ServiceUUIDs = append(adf.ServiceUUIDs, New16BitUUID(uuid))
+			}
+		}
+
+		// Complete List of 128-bit Service Class UUIDs
+		if b := rp.findField(0x07); len(b) > 0 {
+			for i := 0; i < len(b)/16; i++ {
+				var uuid [16]byte
+				copy(uuid[:], b[i*16:i*16+16])
+				adf.ServiceUUIDs = append(adf.ServiceUUIDs, NewUUID(uuid))
+			}
+		}
+
+		// Incomplete List of 128-bit Service Class UUIDs
+		if b := rp.findField(0x06); len(b) > 0 {
+			for i := 0; i < len(b)/16; i++ {
+				var uuid [16]byte
+				copy(uuid[:], b[i*16:i*16+16])
+				adf.ServiceUUIDs = append(adf.ServiceUUIDs, NewUUID(uuid))
+			}
+		}
+
+		// service data
+		sd := rp.ServiceData()
+		if len(sd) > 0 {
+			adf.ServiceData = append(adf.ServiceData, sd...)
+		}
+
+		// manufacturer data
+		md := rp.ManufacturerData()
+		if len(md) > 0 {
+			adf.ManufacturerData = append(adf.ManufacturerData, md...)
+		}
+
+		random := rep.AddressType == GAPAddressTypeRandomStatic
+
+		callback(a, ScanResult{
+			Address: Address{
+				NewMACAddress(makeAddress(rep.Address), random),
+			},
+			RSSI:     int16(rep.RSSI),
+			Directed: rep.Type == 0x01,
+			AdvertisementPayload: &advertisementFields{
+				AdvertisementFields: adf,
+			},
+		})
+	}
 }
 
 func (a *Adapter) StopScan() error {
@@ -206,6 +198,16 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		localRandom = GAPAddressTypeRandomStatic
 	}
 	params = params.withDefaults()
+
+	att := &connectAttempt{address: address}
+	a.connectMu.Lock()
+	if a.connectAttempt != nil {
+		a.connectMu.Unlock()
+		return Device{}, errConnecting
+	}
+	a.connectAttempt = att
+	a.connectMu.Unlock()
+
 	if err := a.hci.LECreateConn(0x0060, // interval
 		0x0030,                       // window
 		0x00,                         // initiatorFilter
@@ -219,60 +221,70 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		0x0004,                       // minCeLength
 		0x0006); err != nil {         // maxCeLength
 
+		a.endConnect(att)
+		if err == hci.ErrCommandFailed {
+			return Device{}, ErrConnect
+		}
 		return Device{}, err
 	}
 
-	// are we connected?
-	start := time.Now()
-	timeout := params.ConnectionTimeout.Duration()
-	for {
-		if err := a.hci.Poll(); err != nil {
-			return Device{}, err
-		}
-
-		if conn, ok := a.hci.Connection(); ok {
-			defer a.hci.ClearConnection()
-
-			random := false
-			if address.IsRandom() {
-				random = true
-			}
-
-			d := Device{
-				Address: Address{
-					NewMACAddress(makeAddress(conn.Address), random),
-				},
-				deviceInternal: &deviceInternal{
-					adapter:                   a,
-					handle:                    conn.Handle,
-					mtu:                       defaultMTU,
-					notificationRegistrations: make([]notificationRegistration, 0),
-				},
-			}
-			a.addConnection(d)
-
-			if a.connectHandler != nil {
-				a.connectHandler(d, ConnectionState{Connected: true})
-			}
-
-			return d, nil
-
-		} else {
-			// check for timeout
-			if time.Since(start) >= timeout {
-				break
-			}
-
-			time.Sleep(5 * time.Millisecond)
+	// Keep the attempt until the cancel completes, so its event cannot reach a
+	// later Connect. See Core v5.4 Vol 4 Part E section 7.8.13.
+	var cancelErr error
+	if !a.waitConnect(att, params.ConnectionTimeout.Duration()) {
+		cancelErr = a.hci.LECancelConn()
+		if cancelErr == nil {
+			a.waitConnect(att, connectCancelTimeout)
 		}
 	}
 
-	// cancel connection attempt that failed
-	if err := a.hci.LECancelConn(); err != nil {
-		return Device{}, err
+	// The connection may have completed before the cancel took effect.
+	if d := a.endConnect(att); d.deviceInternal != nil {
+		return d, nil
+	}
+	if cancelErr != nil {
+		return Device{}, cancelErr
 	}
 
 	return Device{}, ErrConnect
+}
+
+// connectCancelTimeout is how long Connect waits for the connection complete
+// event that follows LE Create Connection Cancel.
+const connectCancelTimeout = time.Second
+
+// waitConnect waits until the event loop hands over the result of Connect, and
+// reports whether it did.
+func (a *Adapter) waitConnect(att *connectAttempt, timeout time.Duration) bool {
+	start := time.Now()
+	for {
+		a.connectMu.Lock()
+		done := att.done
+		a.connectMu.Unlock()
+
+		if done || time.Since(start) >= timeout {
+			return done
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// endConnect ends an attempt and returns its device. The device is zero when
+// the attempt failed or the link dropped before Connect took it.
+func (a *Adapter) endConnect(att *connectAttempt) Device {
+	a.connectMu.Lock()
+	if a.connectAttempt == att {
+		a.connectAttempt = nil
+	}
+	d := att.device
+	a.connectMu.Unlock()
+
+	if d.deviceInternal == nil || a.findConnection(d.handle).deviceInternal != d.deviceInternal {
+		return Device{}
+	}
+
+	return d
 }
 
 type notificationRegistration struct {
@@ -307,6 +319,18 @@ func (d Device) Disconnect() error {
 
 	d.adapter.removeConnection(d)
 	return nil
+}
+
+// SetDataLength asks the controller to send link layer payloads of up to
+// txOctets bytes, from 27 to 251, on this connection. A txTime of 0 asks for
+// the longest transmit time, so that the payload length also holds on the
+// coded PHY. The peer and the controller may settle on less.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	if txTime == 0 {
+		txTime = 0x4290
+	}
+
+	return d.adapter.hci.LESetDataLength(d.handle, txOctets, txTime)
 }
 
 func (d Device) Connected() (bool, error) {
@@ -356,7 +380,6 @@ type Advertisement struct {
 	advData            rawAdvertisementPayload
 	scanResponseData   rawAdvertisementPayload
 	advertising        bool
-	stop               chan struct{}
 	genericServiceInit bool
 }
 
@@ -365,7 +388,6 @@ type Advertisement struct {
 func (a *Adapter) DefaultAdvertisement() *Advertisement {
 	if defaultAdvertisement.adapter == nil {
 		defaultAdvertisement.adapter = a
-		defaultAdvertisement.stop = make(chan struct{})
 	}
 
 	return &defaultAdvertisement
@@ -443,66 +465,6 @@ func (a *Advertisement) Start() error {
 	}
 	a.advertising = true
 
-	// go routine to poll for HCI events while advertising
-	go func() {
-		for {
-			select {
-			case <-a.stop:
-				return
-			default:
-			}
-
-			if err := a.adapter.att.Poll(); err != nil {
-				// TODO: handle error
-				if debug {
-					println("error polling while advertising:", err.Error())
-				}
-			}
-
-			switch {
-			case a.adapter.hci.HasConnection():
-				conn, _ := a.adapter.hci.Connection()
-				random := conn.AddressType == 0x01
-
-				d := Device{
-					Address: Address{
-						NewMACAddress(makeAddress(conn.Address), random),
-					},
-					deviceInternal: &deviceInternal{
-						adapter:                   a.adapter,
-						handle:                    conn.Handle,
-						mtu:                       defaultMTU,
-						notificationRegistrations: make([]notificationRegistration, 0),
-					},
-				}
-				a.adapter.addConnection(d)
-
-				if a.adapter.connectHandler != nil {
-					a.adapter.connectHandler(d, ConnectionState{Connected: true})
-				}
-
-				a.adapter.hci.ClearConnection()
-			case a.adapter.hci.HasDisconnection():
-				disc, _ := a.adapter.hci.Disconnection()
-				d := Device{
-					deviceInternal: &deviceInternal{
-						adapter: a.adapter,
-						handle:  disc.Handle,
-					},
-				}
-				a.adapter.removeConnection(d)
-
-				if a.adapter.connectHandler != nil {
-					a.adapter.connectHandler(d, ConnectionState{Err: disconnectError(disc.Reason)})
-				}
-
-				a.adapter.hci.ClearConnection()
-			}
-
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
-
 	return nil
 }
 
@@ -514,10 +476,7 @@ func (a *Advertisement) Stop() error {
 	}
 	a.advertising = false
 
-	time.Sleep(5 * time.Millisecond)
-	// stop the go routine that polls for HCI events
 	a.adapter.att.ClearLocalData()
-	a.stop <- struct{}{}
 	return nil
 }
 

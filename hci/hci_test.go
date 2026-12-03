@@ -30,8 +30,8 @@ func TestPollBracketsTheRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if f.starts != 1 || f.ends != 1 {
-		t.Errorf("StartRead/EndRead called %d/%d times; want 1/1", f.starts, f.ends)
+	if f.starts == 0 || f.starts != f.ends {
+		t.Errorf("StartRead/EndRead called %d/%d times; want matching calls", f.starts, f.ends)
 	}
 }
 
@@ -39,9 +39,9 @@ func TestCommandComplete(t *testing.T) {
 	opcode := OpCode(OGFInfoParam, OCFReadBDAddr)
 	addr := []byte{1, 2, 3, 4, 5, 6}
 
-	s, _, err := pollOnce(t, commandComplete(opcode, 0, addr...))
-	if err != nil {
-		t.Fatalf("Poll: %v", err)
+	s, _ := answering(opcode, addr...)
+	if err := s.HCI.SendCommand(opcode); err != nil {
+		t.Fatalf("SendCommand: %v", err)
 	}
 	if s.HCI.CommandStatus() != 0 {
 		t.Errorf("CommandStatus = %d; want 0", s.HCI.CommandStatus())
@@ -155,13 +155,9 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasAdvertisement() {
-			t.Fatal("HasAdvertisement = false; want true")
-		}
-
-		rep, ok := s.HCI.Advertisement()
-		if !ok {
-			t.Fatal("Advertisement reported not ok")
+		var rep AdvertisementReport
+		if !s.HCI.NextAdvertisement(&rep) {
+			t.Fatal("NextAdvertisement = false; want true")
 		}
 		if rep.DataLen != 3 {
 			t.Errorf("DataLen = %d; want 3", rep.DataLen)
@@ -179,9 +175,8 @@ func TestAdvertisingReport(t *testing.T) {
 			t.Errorf("AddressType = %d; want 1", rep.AddressType)
 		}
 
-		s.HCI.ClearAdvertisement()
-		if s.HCI.HasAdvertisement() {
-			t.Error("HasAdvertisement after ClearAdvertisement = true; want false")
+		if s.HCI.NextAdvertisement(&rep) {
+			t.Error("NextAdvertisement on an empty queue = true; want false")
 		}
 	})
 
@@ -190,7 +185,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasAdvertisement() {
+		if s.HCI.advLen == 0 {
 			t.Error("a 31 byte report was rejected; want accepted")
 		}
 	})
@@ -200,7 +195,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != ErrInvalidPacket {
 			t.Errorf("handleEventData = %v; want ErrInvalidPacket", err)
 		}
-		if s.HCI.HasAdvertisement() {
+		if s.HCI.advLen != 0 {
 			t.Error("a rejected report was reported; want not reported")
 		}
 	})
@@ -212,7 +207,7 @@ func TestAdvertisingReport(t *testing.T) {
 		if err != ErrInvalidPacket {
 			t.Errorf("handleEventData = %v; want ErrInvalidPacket", err)
 		}
-		if s.HCI.HasAdvertisement() {
+		if s.HCI.advLen != 0 {
 			t.Error("a rejected report was reported; want not reported")
 		}
 	})
@@ -233,7 +228,8 @@ func TestAdvertisingReport(t *testing.T) {
 			t.Fatalf("Poll: %v", err)
 		}
 
-		rep, _ := s.HCI.Advertisement()
+		var rep AdvertisementReport
+		s.HCI.NextAdvertisement(&rep)
 		if rep.RSSI != 0 {
 			t.Errorf("RSSI = %d; want 0 for a multi report event", rep.RSSI)
 		}
@@ -251,11 +247,10 @@ func TestConnectionComplete(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
-		if !s.HCI.HasConnection() {
-			t.Fatal("HasConnection = false; want true")
+		conn, ok := s.HCI.NextConnectionEvent()
+		if !ok {
+			t.Fatal("NextConnectionEvent = false; want true")
 		}
-
-		conn, _ := s.HCI.Connection()
 		if conn.Handle != 0x0040 {
 			t.Errorf("Handle = %#x; want 0x40", conn.Handle)
 		}
@@ -286,7 +281,7 @@ func TestConnectionComplete(t *testing.T) {
 			t.Fatalf("Poll: %v", err)
 		}
 
-		conn, ok := s.HCI.Connection()
+		conn, ok := s.HCI.NextConnectionEvent()
 		if !ok {
 			t.Fatal("no connection reported")
 		}
@@ -322,11 +317,10 @@ func TestDisconnectionComplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if !s.HCI.HasDisconnection() {
-		t.Fatal("HasDisconnection = false; want true")
+	disc, ok := s.HCI.NextConnectionEvent()
+	if !ok || !disc.Disconnected {
+		t.Fatalf("NextConnectionEvent = %v, %v; want a disconnection", disc, ok)
 	}
-
-	disc, _ := s.HCI.Disconnection()
 	if disc.Handle != 0x0040 {
 		t.Errorf("Handle = %#x; want 0x40", disc.Handle)
 	}
@@ -334,9 +328,8 @@ func TestDisconnectionComplete(t *testing.T) {
 		t.Errorf("Reason = %#x; want %#x", disc.Reason, ReasonRemoteUserTerminated)
 	}
 
-	s.HCI.ClearConnection()
-	if s.HCI.HasDisconnection() {
-		t.Error("HasDisconnection after ClearConnection = true; want false")
+	if _, ok := s.HCI.NextConnectionEvent(); ok {
+		t.Error("NextConnectionEvent on an empty queue = true; want false")
 	}
 }
 
@@ -430,13 +423,8 @@ func TestHardwareError(t *testing.T) {
 }
 
 func TestUnknownPacketType(t *testing.T) {
-	s := newTestStack(&fakeTransport{})
-	copy(s.HCI.buf, []byte{0x09, 1, 2, 3, 4})
-	s.HCI.end = 5
-	s.HCI.pos = 5
-
-	if _, err := s.HCI.processPacket(); err != ErrUnknown {
-		t.Errorf("processPacket = %v; want ErrUnknown", err)
+	if _, err := packetLength([]byte{0x09, 1, 2, 3, 4}); err != ErrUnknown {
+		t.Errorf("packetLength = %v; want ErrUnknown", err)
 	}
 }
 
@@ -455,13 +443,9 @@ func TestACLPacketLongerThanTheBufferCanHold(t *testing.T) {
 	// The ACL length comes off the wire. A length that no buffer could ever
 	// hold has to be rejected rather than waited on.
 	pkt := []byte{PacketACLData, 0x40, 0x00, 0xff, 0xff, 0, 0, 0, 0}
-	s := newTestStack(&fakeTransport{})
-	copy(s.HCI.buf, pkt)
-	s.HCI.end = len(pkt)
-	s.HCI.pos = len(pkt)
 
-	if _, err := s.HCI.processPacket(); err != ErrInvalidPacket {
-		t.Errorf("processPacket = %v; want ErrInvalidPacket", err)
+	if _, err := packetLength(pkt); err != ErrInvalidPacket {
+		t.Errorf("packetLength = %v; want ErrInvalidPacket", err)
 	}
 }
 
@@ -589,7 +573,7 @@ func TestTwoEventsInOneRead(t *testing.T) {
 	if err := s.HCI.Poll(); err != nil {
 		t.Fatalf("first Poll: %v", err)
 	}
-	if !s.HCI.HasDisconnection() {
+	if ev, ok := s.HCI.NextConnectionEvent(); !ok || !ev.Disconnected {
 		t.Error("first poll did not handle the disconnection")
 	}
 
@@ -674,7 +658,7 @@ func TestPollSwallowsAParseError(t *testing.T) {
 	if err := s.HCI.Poll(); err != nil {
 		t.Errorf("Poll on a malformed packet = %v; want nil", err)
 	}
-	if s.HCI.HasAdvertisement() {
+	if s.HCI.advLen != 0 {
 		t.Error("a malformed report was reported; want not reported")
 	}
 
@@ -794,6 +778,56 @@ func TestNoPacketPanicsThroughPoll(t *testing.T) {
 
 			s := newTestStack(&fakeTransport{rx: [][]byte{pkt}})
 			_ = s.HCI.Poll()
+		}
+	}
+}
+
+func TestDataLengthChange(t *testing.T) {
+	s := newTestStack(&fakeTransport{})
+	s.HCI.addConn(0x0040)
+
+	if dl, _ := s.HCI.DataLength(0x0040); dl.MaxTxOctets != 27 || dl.MaxRxTime != 328 {
+		t.Errorf("initial DataLength = %+v; want 27 octets and 328 us", dl)
+	}
+
+	// handle, max tx octets, max tx time, max rx octets, max rx time
+	pkt := leEvent(LEMetaDataLengthChange, 0x40, 0x00, 0xfb, 0x00, 0x48, 0x08, 0xfb, 0x00, 0x48, 0x08)
+	if err := s.HCI.handleEventData(pkt[1:]); err != nil {
+		t.Fatalf("handleEventData: %v", err)
+	}
+
+	want := DataLength{MaxTxOctets: 251, MaxTxTime: 2120, MaxRxOctets: 251, MaxRxTime: 2120}
+	if dl, ok := s.HCI.DataLength(0x0040); !ok || dl != want {
+		t.Errorf("DataLength = %+v, %v; want %+v", dl, ok, want)
+	}
+	if _, ok := s.HCI.DataLength(0x0041); ok {
+		t.Error("DataLength of an unknown connection reported ok")
+	}
+
+	short := leEvent(LEMetaDataLengthChange, 0x40, 0x00, 0xfb, 0x00)
+	if err := s.HCI.handleEventData(short[1:]); err != ErrInvalidPacket {
+		t.Errorf("handleEventData on a short event = %v; want ErrInvalidPacket", err)
+	}
+}
+
+func TestNewlyEnabledLEEventsAreNotErrors(t *testing.T) {
+	for _, sub := range []uint8{LEMetaPHYUpdateComplete, LEMetaExtendedAdvertisingReport, LEMetaChannelSelectionAlgorithm} {
+		if _, err := parseEvent(leEvent(sub, 0x00, 0x40, 0x00, 0x01, 0x01)); err != nil {
+			t.Errorf("subevent %#x: handleEventData = %v; want nil", sub, err)
+		}
+
+		s := newTestStack(&fakeTransport{})
+		var got uint8
+		s.HCI.SetLEEventHandler(func(subevent uint8, params []byte) (bool, error) {
+			got = subevent
+			return true, nil
+		})
+		pkt := leEvent(sub, 0x00, 0x40, 0x00, 0x01, 0x01)
+		if err := s.HCI.handleEventData(pkt[1:]); err != nil {
+			t.Errorf("subevent %#x with a handler: %v", sub, err)
+		}
+		if got != sub {
+			t.Errorf("handler saw subevent %#x; want %#x", got, sub)
 		}
 	}
 }
