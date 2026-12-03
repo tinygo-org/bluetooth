@@ -1259,6 +1259,8 @@ func (h *HCI) handleL2CAP(handle uint16, pdu []byte) error {
 		}
 
 		return h.l2cap.handleData(handle, pdu[4:])
+	case CIDSecurity:
+		return h.handleSMP(handle, pdu[4:])
 	default:
 		if debug {
 			println("unknown acl data cid", cid)
