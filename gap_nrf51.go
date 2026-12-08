@@ -140,6 +140,14 @@ func (d Device) RequestConnectionParams(params ConnectionParams) error {
 	return errNotYetImplmented
 }
 
+// SetDataLength asks for link layer payloads of up to txOctets bytes on this
+// connection.
+//
+// The s110 SoftDevice has no data length extension, so this returns an error.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	return errNotSupported
+}
+
 // Connected returns whether the device is currently connected.
 //
 // Not yet implemented on the nrf51.

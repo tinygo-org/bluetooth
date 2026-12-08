@@ -569,6 +569,15 @@ func (d Device) RequestConnectionParams(params ConnectionParams) error {
 	return nil
 }
 
+// SetDataLength asks for link layer payloads of up to txOctets bytes on this
+// connection.
+//
+// BlueZ has no D-Bus API for it, so this returns an error. The kernel
+// negotiates the data length by itself.
+func (d Device) SetDataLength(txOctets, txTime uint16) error {
+	return errNotSupported
+}
+
 // SetRandomAddress sets the random address to be used for advertising.
 func (a *Adapter) SetRandomAddress(mac MAC) error {
 	addr, err := a.adapter.GetProperty("org.bluez.Adapter1.Address")
