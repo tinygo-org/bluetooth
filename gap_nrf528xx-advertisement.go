@@ -83,7 +83,7 @@ func (a *Advertisement) Configure(options AdvertisementOptions) error {
 	}
 	params := C.ble_gap_adv_params_t{
 		properties: C.ble_gap_adv_properties_t{
-			_type: typ,
+			_type: C.uint8_t(typ),
 		},
 		interval: C.uint32_t(options.Interval),
 	}
