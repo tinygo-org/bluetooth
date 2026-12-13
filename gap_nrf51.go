@@ -89,7 +89,7 @@ func (a *Advertisement) Stop() error {
 // is lost.
 func (a *Advertisement) start() C.uint32_t {
 	params := C.ble_gap_adv_params_t{
-		_type:    a.typ,
+		_type:    C.uint8_t(a.typ),
 		fp:       C.BLE_GAP_ADV_FP_ANY,
 		interval: C.uint16_t(a.interval),
 		timeout:  0, // no timeout
