@@ -312,3 +312,19 @@ func TestCommandReturnsStatusAndParameters(t *testing.T) {
 		t.Errorf("Command = %d, %d, %v; want status 0x0c", status, n, err)
 	}
 }
+
+func TestSetMaxACLLength(t *testing.T) {
+	s := newTestStack(&fakeTransport{})
+	s.HCI.SetMaxACLLength(247)
+	s.HCI.setBufferSize(251, 8)
+	s.HCI.setBREDRBufferSize(1021, 8)
+	if s.HCI.ACLDataLength() != 247 || s.HCI.BREDRDataLength() != 247 {
+		t.Errorf("lengths = %d, %d; want 247", s.HCI.ACLDataLength(), s.HCI.BREDRDataLength())
+	}
+
+	s.HCI.SetMaxACLLength(1)
+	s.HCI.setBufferSize(251, 8)
+	if s.HCI.ACLDataLength() != minACLLength {
+		t.Errorf("ACLDataLength = %d; want %d", s.HCI.ACLDataLength(), minACLLength)
+	}
+}
