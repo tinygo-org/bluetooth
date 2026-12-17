@@ -423,7 +423,7 @@ func TestHardwareError(t *testing.T) {
 }
 
 func TestUnknownPacketType(t *testing.T) {
-	if _, err := packetLength([]byte{0x09, 1, 2, 3, 4}); err != ErrUnknown {
+	if _, err := packetLength([]byte{0x09, 1, 2, 3, 4}, MaxPacketSize); err != ErrUnknown {
 		t.Errorf("packetLength = %v; want ErrUnknown", err)
 	}
 }
@@ -444,7 +444,7 @@ func TestACLPacketLongerThanTheBufferCanHold(t *testing.T) {
 	// hold has to be rejected rather than waited on.
 	pkt := []byte{PacketACLData, 0x40, 0x00, 0xff, 0xff, 0, 0, 0, 0}
 
-	if _, err := packetLength(pkt); err != ErrInvalidPacket {
+	if _, err := packetLength(pkt, MaxPacketSize); err != ErrInvalidPacket {
 		t.Errorf("packetLength = %v; want ErrInvalidPacket", err)
 	}
 }

@@ -225,6 +225,7 @@ type HCI struct {
 	brACLLen          uint16
 	brMaxPkt          uint16
 	brPendingPkt      uint16
+	brRxLen           uint16
 	maxACLLen         uint16
 	leShared          bool
 	conns             [MaxConnections]aclConn
@@ -473,7 +474,7 @@ func (h *HCI) nextPacket() ([]byte, error) {
 			return nil, err
 		}
 
-		n, err := packetLength(h.buf[:h.end])
+		n, err := packetLength(h.buf[:h.end], len(h.pkt))
 		switch {
 		case err != nil:
 			if debug {
@@ -546,7 +547,8 @@ func (h *HCI) fill() (bool, error) {
 
 // packetLength returns the length of the packet at the start of buf,
 // including the packet type byte, or 0 when buf does not hold all of it yet.
-func packetLength(buf []byte) (int, error) {
+// A packet longer than limit is invalid.
+func packetLength(buf []byte, limit int) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
@@ -575,7 +577,7 @@ func packetLength(buf []byte) (int, error) {
 
 	// The length comes off the wire, so it may be larger than the read
 	// buffer can ever hold.
-	if n > MaxPacketSize {
+	if n > limit {
 		return 0, ErrInvalidPacket
 	}
 	if len(buf) < n {
@@ -618,7 +620,7 @@ func (h *HCI) pollCompleted() error {
 	}
 
 	for pos := 0; pos < h.end; {
-		n, err := packetLength(h.buf[pos:h.end])
+		n, err := packetLength(h.buf[pos:h.end], len(h.pkt))
 		if err != nil || n == 0 {
 			// Poll deals with a bad packet.
 			return nil
@@ -908,7 +910,9 @@ func (h *HCI) ReadBufferSize() error {
 		return ErrInvalidPacket
 	}
 
-	h.setBREDRBufferSize(binary.LittleEndian.Uint16(resp[0:]), binary.LittleEndian.Uint16(resp[3:]))
+	pktLen := binary.LittleEndian.Uint16(resp[0:])
+	h.setBREDRBufferSize(pktLen, binary.LittleEndian.Uint16(resp[3:]))
+	h.brRxLen = pktLen
 
 	return nil
 }
@@ -926,18 +930,22 @@ func (h *HCI) setBREDRBufferSize(pktLen, maxPkt uint16) {
 	h.mu.Unlock()
 }
 
-// MaxACLRxLength is the largest ACL data length that the host accepts. A
-// packet of this size fits in the read buffer.
+// MaxACLRxLength is the largest ACL data length that the default read buffer
+// takes.
 const MaxACLRxLength = MaxPacketSize - 5
 
 // HostBufferSize tells the controller the size and number of the host ACL
-// buffers, so that it splits BR/EDR data into packets that fit. See Core v5.4
-// Vol 4 Part E section 7.3.39.
+// buffers. See Core v5.4 Vol 4 Part E section 7.3.39. The size is the BR/EDR
+// buffer size of the controller from ReadBufferSize, and the read buffer grows
+// to take it. The CYW43439 sends packets that large whatever the host says.
 func (h *HCI) HostBufferSize(numACL uint16) error {
+	aclLen := max(h.brRxLen, MaxACLRxLength)
+	h.growReadBuffer(int(aclLen))
+
 	// The ACL packet length, the SCO packet length, the number of ACL packets
 	// and the number of SCO packets.
 	var b [7]byte
-	binary.LittleEndian.PutUint16(b[0:], MaxACLRxLength)
+	binary.LittleEndian.PutUint16(b[0:], aclLen)
 	binary.LittleEndian.PutUint16(b[3:], numACL)
 
 	status, _, err := h.sendCommand(OGFHostCtl<<OGFCommandPos|OCFHostBufferSize, b[:], nil)
@@ -949,6 +957,25 @@ func (h *HCI) HostBufferSize(numACL uint16) error {
 	}
 
 	return nil
+}
+
+// growReadBuffer makes the read and packet buffers take ACL packets with
+// aclLen bytes of data. It keeps what the read buffer holds.
+func (h *HCI) growReadBuffer(aclLen int) {
+	size := hciACLLenPos + 1 + aclLen
+	if size <= len(h.pkt) {
+		return
+	}
+
+	h.pollMu.Lock()
+	defer h.pollMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	buf := make([]byte, (size+TransportOverhead+3)&^3)
+	h.end = copy(buf, h.buf[:h.end])
+	h.buf = buf
+	h.pkt = make([]byte, size)
 }
 
 func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
