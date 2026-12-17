@@ -6,43 +6,136 @@ import (
 	"errors"
 	"time"
 
+	"tinygo.org/x/bluetooth/classic"
+	"tinygo.org/x/bluetooth/classic/internal/wait"
 	"tinygo.org/x/bluetooth/hci"
 )
 
-type waiter struct {
-	match func(code byte, p []byte) bool
-	ch    chan []byte
+// match picks events by code, and by an address or a connection handle at a
+// fixed place in the parameters.
+type match struct {
+	codes  [4]byte
+	n      int // codes in use
+	min    int // the least parameter length
+	addrAt int // the place of the address, or -1
+	addr   classic.Addr
+	handle int // the handle at p[1:], or -1
 }
 
-func (h *Host) watch(n int, match func(code byte, p []byte) bool) *waiter {
-	w := &waiter{match: match, ch: make(chan []byte, n)}
+func matchCodes(codes ...byte) match {
+	m := match{addrAt: -1, handle: -1}
+	m.n = copy(m.codes[:], codes)
+	return m
+}
+
+func matchAddr(code byte, at, min int, a classic.Addr) match {
+	return match{codes: [4]byte{code}, n: 1, min: min, addrAt: at, addr: a, handle: -1}
+}
+
+func matchHandle(code byte, min int, handle uint16) match {
+	return match{codes: [4]byte{code}, n: 1, min: min, addrAt: -1, handle: int(handle)}
+}
+
+func (m *match) ok(code byte, p []byte) bool {
+	found := false
+	for _, c := range m.codes[:m.n] {
+		found = found || c == code
+	}
+	switch {
+	case !found || len(p) < m.min:
+		return false
+	case m.addrAt >= 0:
+		return len(p) >= m.addrAt+6 && addrOf(p[m.addrAt:m.addrAt+6]) == m.addr
+	case m.handle >= 0:
+		return len(p) >= 3 && int(le16(p[1:])&0x0FFF) == m.handle
+	}
+	return true
+}
+
+// waiter takes the events its match picks. A waiter for one event keeps it
+// in buf, and goes back to the pool of the host after use.
+type waiter struct {
+	m     match
+	ch    chan []byte
+	timer wait.Timer
+	got   bool
+	buf   [256]byte
+}
+
+func (h *Host) watch(n int, m match) *waiter {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	var w *waiter
+	if k := len(h.spare); n == 1 && k > 0 {
+		w = h.spare[k-1]
+		h.spare = h.spare[:k-1]
+	} else {
+		w = &waiter{ch: make(chan []byte, n)}
+	}
+	w.m = m
 	h.waiters = append(h.waiters, w)
-	h.mu.Unlock()
 	return w
 }
 
+// unwatch ends w. Events no longer reach it once unwatch returns.
 func (h *Host) unwatch(w *waiter) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	for i, x := range h.waiters {
 		if x == w {
 			h.waiters = append(h.waiters[:i], h.waiters[i+1:]...)
 			break
 		}
 	}
-	h.mu.Unlock()
+	if cap(w.ch) == 1 {
+		select {
+		case <-w.ch:
+		default:
+		}
+		w.got = false
+		h.spare = append(h.spare, w)
+	}
 }
 
 var errTimeout = errors.New("hcihost: no answer from the controller")
 
 func (h *Host) next(w *waiter, d time.Duration) ([]byte, error) {
-	t := time.NewTimer(d)
-	defer t.Stop()
+	defer w.timer.Stop()
 	select {
 	case p := <-w.ch:
 		return p, nil
-	case <-t.C:
+	case <-w.timer.Start(d):
 		return nil, errTimeout
+	}
+}
+
+// deliver hands an event to the waiters that match it. It holds h.mu, so
+// that unwatch can put a waiter back in the pool. The sends do not block.
+func (h *Host) deliver(code byte, p []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var cp []byte
+	for _, w := range h.waiters {
+		if !w.m.ok(code, p) {
+			continue
+		}
+		if cap(w.ch) == 1 {
+			if !w.got {
+				w.got = true
+				w.buf[0] = code
+				w.ch <- w.buf[:1+copy(w.buf[1:], p)]
+			}
+			continue
+		}
+		if cp == nil {
+			cp = make([]byte, 1+len(p))
+			cp[0] = code
+			copy(cp[1:], p)
+		}
+		select {
+		case w.ch <- cp:
+		default:
+		}
 	}
 }
 
@@ -88,26 +181,7 @@ func (h *Host) handleEvent(code byte, p []byte) (bool, error) {
 		}
 	}
 
-	h.mu.Lock()
-	var ws []*waiter
-	for _, w := range h.waiters {
-		if w.match(code, p) {
-			ws = append(ws, w)
-		}
-	}
-	h.mu.Unlock()
-	if len(ws) == 0 {
-		return true, nil
-	}
-	cp := make([]byte, 1+len(p))
-	cp[0] = code
-	copy(cp[1:], p)
-	for _, w := range ws {
-		select {
-		case w.ch <- cp:
-		default:
-		}
-	}
+	h.deliver(code, p)
 	return true, nil
 }
 

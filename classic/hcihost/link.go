@@ -13,13 +13,7 @@ import (
 // Inquiry finds devices for about d, in 1.28 s steps, and asks the ones
 // without a name for it.
 func (h *Host) Inquiry(d time.Duration) ([]classic.Device, error) {
-	w := h.watch(64, func(code byte, p []byte) bool {
-		switch code {
-		case hci.EventInquiryResult, hci.EventInquiryResultRSSI, hci.EventExtendedInquiryResult, hci.EventInquiryComplete:
-			return true
-		}
-		return false
-	})
+	w := h.watch(64, matchCodes(hci.EventInquiryResult, hci.EventInquiryResultRSSI, hci.EventExtendedInquiryResult, hci.EventInquiryComplete))
 	defer h.unwatch(w)
 	units := int(d / (1280 * time.Millisecond))
 	if units < 1 {
@@ -86,9 +80,7 @@ func class(b []byte) uint32 { return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2
 
 // RemoteName asks a device for its name.
 func (h *Host) RemoteName(d classic.Device) (string, error) {
-	w := h.watch(1, func(code byte, p []byte) bool {
-		return code == hci.EventRemoteNameComplete && len(p) >= 7 && addrOf(p[1:7]) == d.Addr
-	})
+	w := h.watch(1, matchAddr(hci.EventRemoteNameComplete, 1, 7, d.Addr))
 	defer h.unwatch(w)
 	p := make([]byte, 10)
 	copy(p, d.Addr[:])
@@ -119,9 +111,7 @@ func (h *Host) Connect(a classic.Addr) (*Conn, error) {
 	if c := h.Conn(a); c != nil {
 		return c, nil
 	}
-	w := h.watch(1, func(code byte, p []byte) bool {
-		return code == hci.EventConnComplete && len(p) >= 9 && addrOf(p[3:9]) == a
-	})
+	w := h.watch(1, matchAddr(hci.EventConnComplete, 3, 9, a))
 	defer h.unwatch(w)
 	p := make([]byte, 13)
 	copy(p, a[:])
@@ -174,20 +164,20 @@ func (c *Conn) SetSupervisionTimeout(d time.Duration) error {
 	return err
 }
 
+func (c *Conn) policy(v byte) error {
+	p := [4]byte{byte(c.Handle), byte(c.Handle >> 8), v, 0}
+	_, err := c.h.Command(opWriteLinkPolicy, p[:])
+	return err
+}
+
 // TakeCentral asks for a role switch so that this side becomes the central.
 func (c *Conn) TakeCentral() error {
 	h := c.h
-	policy := func(v byte) error {
-		_, err := h.Command(opWriteLinkPolicy, []byte{byte(c.Handle), byte(c.Handle >> 8), v, 0})
+	if err := c.policy(byte(h.LinkPolicy) | 0x01); err != nil {
 		return err
 	}
-	if err := policy(byte(h.LinkPolicy) | 0x01); err != nil {
-		return err
-	}
-	defer policy(byte(h.LinkPolicy))
-	w := h.watch(1, func(code byte, p []byte) bool {
-		return code == hci.EventRoleChange && len(p) >= 8 && addrOf(p[1:7]) == c.Addr
-	})
+	defer c.policy(byte(h.LinkPolicy))
+	w := h.watch(1, matchAddr(hci.EventRoleChange, 1, 8, c.Addr))
 	defer h.unwatch(w)
 	p := make([]byte, 7)
 	copy(p, c.Addr[:])
@@ -222,14 +212,16 @@ func (c *Conn) Sniff(maxSlots, minSlots, attempt, timeout uint16) error {
 
 // ExitSniff returns the link to active mode.
 func (c *Conn) ExitSniff() error {
-	_, err := c.h.Command(opExitSniffMode, handleParams(c.Handle))
+	hp := handleParams(c.Handle)
+	_, err := c.h.Command(opExitSniffMode, hp[:])
 	return err
 }
 
 // RSSI is the RSSI of the link in dB relative to the golden receive power
 // range, not in dBm. See Core v5.4 Vol 4 Part E section 7.5.4.
 func (c *Conn) RSSI() (int8, error) {
-	ret, err := c.h.Command(opReadRSSI, handleParams(c.Handle))
+	hp := handleParams(c.Handle)
+	ret, err := c.h.Command(opReadRSSI, hp[:])
 	if err != nil {
 		return 0, err
 	}
@@ -254,12 +246,11 @@ func (h *Host) DisconnectAll() {
 }
 
 func (c *Conn) wait(w *waiter, d time.Duration) ([]byte, error) {
-	t := time.NewTimer(d)
-	defer t.Stop()
+	defer w.timer.Stop()
 	select {
 	case p := <-w.ch:
 		return p, nil
-	case <-t.C:
+	case <-w.timer.Start(d):
 		return nil, errTimeout
 	case <-c.closed:
 		return nil, c.Reason()
