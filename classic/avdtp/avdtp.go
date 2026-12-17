@@ -56,6 +56,10 @@ const (
 	errBadState       = 0x31
 )
 
+// mediaWait is how long a Start waits for a media channel that is opened but
+// not yet handed to its stream.
+const mediaWait = time.Second
+
 // Media codec types.
 const (
 	CodecSBC = 0x00
@@ -786,6 +790,9 @@ func (s *Session) command(label, signal byte, p []byte) {
 			from, to := stateOpen, stateStreaming
 			if signal == sigSuspend {
 				from, to = stateStreaming, stateOpen
+			} else if st != nil && st.isState(stateOpening) {
+				// The media channel can still be on its way to the stream.
+				st.WaitOpen(mediaWait)
 			}
 			if st == nil || !st.setState(from, to) {
 				s.reply(label, msgReject, signal, []byte{p[0], errBadState})
