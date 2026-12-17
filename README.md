@@ -12,6 +12,8 @@ By using [TinyGo](https://tinygo.org/), it can also be used running "bare metal"
 
 The Go Bluetooth package can be used to create both Bluetooth Low Energy Centrals as well as to create Bluetooth Low Energy Peripherals.
 
+It also has support for [Bluetooth Classic](#bluetooth-classic) (BR/EDR) on Linux and on boards with an HCI co-processor, including A2DP audio on the Raspberry Pi Pico W.
+
 > [!IMPORTANT]
 > You can help TinyGo with a financial contribution using OpenCollective. Please see https://opencollective.com/tinygo for more information. Thank you!
 
@@ -121,6 +123,82 @@ func must(action string, err error) {
 | Local services                   | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
 | Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
 | Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+
+## Bluetooth Classic
+
+The packages in `classic/` add Bluetooth Classic (BR/EDR). The stack is a port of [tinygo-bluetooth-classic](https://github.com/wieoapps/tinygo-bluetooth-classic) by Wieo AB, under the BSD 3-Clause license in [classic/LICENSE](./classic/LICENSE).
+
+| Package | Use |
+| ------- | --- |
+| `classic` | Addresses, devices and link key storage |
+| `classic/hcihost` | Discovery, connections and pairing on an HCI controller |
+| `classic/l2cap` | L2CAP channels on an HCI controller |
+| `classic/sdp` | Service Discovery Protocol |
+| `classic/avdtp` | Audio/Video Distribution Transport Protocol |
+| `classic/avrcp` | Audio/Video Remote Control Profile |
+| `classic/a2dp` | A2DP audio source and sink |
+| `classic/sbc` | SBC audio encoder and decoder |
+| `classic/bluez` | Discovery, pairing and L2CAP channels on Linux |
+| `classic/sim` | A simulated controller for tests |
+
+|                    | Linux              | CYW43439 (RP2040-W) | Other HCI boards   |
+| ------------------ | ------------------ | ------------------- | ------------------ |
+| API used           | BlueZ and sockets  | HCI                 | HCI                |
+| Discovery          | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
+| Pairing            | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
+| L2CAP channels     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
+| A2DP source, sink  | :x:                | :heavy_check_mark:  | :heavy_check_mark: |
+
+Only the Pico W is tested on hardware. Other HCI boards build, but their controller must support BR/EDR. Most only support Bluetooth Low Energy.
+
+`Adapter.Classic` gives the Bluetooth Classic host of the adapter. On HCI boards it shares the controller with Bluetooth Low Energy, so both work at the same time. This example finds devices near you:
+
+```go
+package main
+
+import (
+	"time"
+
+	"tinygo.org/x/bluetooth"
+	"tinygo.org/x/bluetooth/classic"
+)
+
+var adapter = bluetooth.DefaultAdapter
+
+func main() {
+	must("enable adapter", adapter.Enable())
+	host := adapter.Classic(classic.MemKeys{})
+	must("start classic", host.Init())
+
+	devices, err := host.Inquiry(10 * time.Second)
+	must("find devices", err)
+	for _, d := range devices {
+		println(d.Addr.String(), d.RSSI, d.Name)
+	}
+}
+
+func must(action string, err error) {
+	if err != nil {
+		panic("failed to " + action + ": " + err.Error())
+	}
+}
+```
+
+The examples `classic-discover`, `classic-speaker` (A2DP source) and `classic-sink` (A2DP sink) show more.
+
+### Bluetooth Classic on HCI boards
+
+On HCI boards, link keys go to the `classic.KeyStore` that you give to `Adapter.Classic`. `classic.MemKeys` keeps them in memory only, so a device must pair again after a reset.
+
+The CYW43439 does Wi-Fi and Bluetooth on one antenna. Bluetooth Classic together with Wi-Fi is not tested. The upstream project reports that an A2DP stream next to Wi-Fi can stall the chip with the released `cyw43439` driver. `hcihost.WiFiChannelBad` and `Host.SetAFHChannels` move Bluetooth off the Wi-Fi channel.
+
+### Bluetooth Classic on Linux
+
+On Linux, BlueZ keeps the link keys, and the kernel does L2CAP. A2DP is not available, because `bluetoothd` uses AVDTP and AVRCP for its own audio support.
+
+- `Host.SetPairable` makes your program the pairing agent of BlueZ, with Just Works pairing.
+- `Host.Dial` and `Host.Listen` open and take L2CAP channels. A PSM below 0x1001 needs `CAP_NET_BIND_SERVICE`. `Listen` returns `bluez.ErrPSMInUse` when `bluetoothd` or another program has the PSM.
+- The kernel takes a channel from a device only on an encrypted link, except for SDP. Set `Host.Secure` for `Dial`. A device that opens a channel to Linux must make the link secure first.
 
 ## Linux
 
