@@ -60,6 +60,7 @@ func (a *Adapter) Enable() error {
 	transport := &hciSPI{dev: dev}
 
 	a.initStack(transport)
+	a.hci.SetMaxACLLength(cyw43439MaxACL)
 	if debug {
 		println("Enabling CYW43439 device")
 	}
@@ -72,6 +73,11 @@ func (a *Adapter) Enable() error {
 
 	return nil
 }
+
+// cyw43439MaxACL fits an ACL packet with its 5 byte header and the 4 byte SDIO
+// header in the 256 byte write buffer of the driver. See hci_write in
+// github.com/soypat/cyw43439 bluetooth.go.
+const cyw43439MaxACL = 247
 
 // Reset is a no-op on CYW43439. Provided for interface symmetry.
 func (a *Adapter) Reset() error {
