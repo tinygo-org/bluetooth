@@ -225,6 +225,7 @@ type HCI struct {
 	brACLLen          uint16
 	brMaxPkt          uint16
 	brPendingPkt      uint16
+	maxACLLen         uint16
 	leShared          bool
 	conns             [MaxConnections]aclConn
 	numConns          int
@@ -914,7 +915,7 @@ func (h *HCI) ReadBufferSize() error {
 
 func (h *HCI) setBREDRBufferSize(pktLen, maxPkt uint16) {
 	pktLen = max(pktLen, minACLLength)
-	pktLen = min(pktLen, uint16(len(h.writebuf)-5))
+	pktLen = min(pktLen, h.aclLimit())
 
 	h.txMu.Lock()
 	h.brACLLen = pktLen
@@ -955,8 +956,7 @@ func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
 		pktLen = minACLLength
 	}
 
-	// A fragment has to fit in the write buffer after the 5 byte header.
-	if limit := uint16(len(h.writebuf) - 5); pktLen > limit {
+	if limit := h.aclLimit(); pktLen > limit {
 		pktLen = limit
 	}
 
@@ -967,6 +967,23 @@ func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
 	h.mu.Lock()
 	h.maxPkt = maxPkt
 	h.mu.Unlock()
+}
+
+// aclLimit is the largest ACL fragment that fits in the write buffer after
+// the 5 byte header, and within the limit of the transport.
+func (h *HCI) aclLimit() uint16 {
+	limit := uint16(len(h.writebuf) - 5)
+	if h.maxACLLen != 0 {
+		limit = min(limit, h.maxACLLen)
+	}
+	return limit
+}
+
+// SetMaxACLLength caps the ACL fragments that are sent to the controller, for
+// a transport that takes smaller packets. Call it before the buffer sizes are
+// read.
+func (h *HCI) SetMaxACLLength(n uint16) {
+	h.maxACLLen = max(n, minACLLength)
 }
 
 // BREDRDataLength returns the largest ACL fragment that is sent to the
