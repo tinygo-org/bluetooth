@@ -48,3 +48,26 @@ func TestTimerAllocs(t *testing.T) {
 		t.Fatalf("%v allocations per use", n)
 	}
 }
+
+func TestCalls(t *testing.T) {
+	var c Calls
+	x := c.Add(3)
+	if c.At(3) != x || c.At(4) != nil {
+		t.Fatal("At")
+	}
+	x.C <- []byte{1}
+	if c.Take(3) != x || c.At(3) != nil {
+		t.Fatal("Take")
+	}
+	c.Put(x)
+	if y := c.Add(5); y != x || len(y.C) != 0 {
+		t.Fatal("Put did not drain, or Add did not reuse")
+	}
+	n := testing.AllocsPerRun(50, func() {
+		c.Put(c.Take(5))
+		c.Add(5)
+	})
+	if n != 0 {
+		t.Fatalf("%v allocations per request", n)
+	}
+}
