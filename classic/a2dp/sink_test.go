@@ -26,8 +26,6 @@ func sinkSetup(t *testing.T, pairable func() bool) (*a2dp.Sink, *a2dp.Source, cl
 	h.Name = "Test sink"
 	h.Pairable = func(classic.Addr) bool { return pairable() }
 	sink := a2dp.NewSink(h)
-	sink.Mux.Queue = 4
-	sink.Mux.RxSlots = 12
 	if err := h.Init(); err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +215,6 @@ func TestSinkTakesASecondSource(t *testing.T) {
 	h.Name = "Test sink"
 	h.Pairable = func(classic.Addr) bool { return true }
 	sink := a2dp.NewSinkFor(h, 2)
-	sink.Mux.Queue = 4
-	sink.Mux.RxSlots = 12
 	if err := h.Init(); err != nil {
 		t.Fatal(err)
 	}
