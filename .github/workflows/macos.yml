@@ -23,7 +23,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
       - name: Run unit tests
-        run: go test ./ ./ble ./hci
+        run: go test ./ ./ble ./hci ./classic/...
       - name: "Run macOS smoke tests"
         run: make smoketest-macos
   
@@ -40,6 +40,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Run unit tests
-        run: go test ./ ./ble ./hci
+        run: go test ./ ./ble ./hci ./classic/...
       - name: "Run macOS smoke tests"
         run: make smoketest-macos
