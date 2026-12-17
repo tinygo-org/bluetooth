@@ -14,18 +14,17 @@ import (
 	"tinygo.org/x/bluetooth/hci"
 )
 
-// New makes a host on c. Setup, if not nil, runs before Init. The poll loop
-// and the controller stop at the end of the test.
-func New(t testing.TB, c *sim.Controller, keys classic.KeyStore, setup func(*hcihost.Host)) *hcihost.Host {
-	t.Helper()
+// Begin makes a host on c and starts its poll loop, but does not call Init.
+// Stop ends the poll loop and closes the controller.
+func Begin(c *sim.Controller, keys classic.KeyStore) (h *hcihost.Host, stop func(), err error) {
 	x := hci.NewStack(c).HCI
-	stop := make(chan struct{})
+	quit := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
 			select {
-			case <-stop:
+			case <-quit:
 				return
 			default:
 			}
@@ -33,14 +32,41 @@ func New(t testing.TB, c *sim.Controller, keys classic.KeyStore, setup func(*hci
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	t.Cleanup(func() { close(stop); <-done; c.Close() })
+	stop = func() {
+		select {
+		case <-quit:
+		default:
+			close(quit)
+			<-done
+			c.Close()
+		}
+	}
 	if err := x.Reset(); err != nil {
-		t.Fatal(err)
+		stop()
+		return nil, nil, err
 	}
 	if err := x.SetEventMask(0x3FFFFFFFFFFFFFFF); err != nil {
+		stop()
+		return nil, nil, err
+	}
+	return hcihost.New(x, keys), stop, nil
+}
+
+// NewHost is Begin for a test. It stops at the end of the test.
+func NewHost(t testing.TB, c *sim.Controller, keys classic.KeyStore) *hcihost.Host {
+	t.Helper()
+	h, stop, err := Begin(c, keys)
+	if err != nil {
 		t.Fatal(err)
 	}
-	h := hcihost.New(x, keys)
+	t.Cleanup(stop)
+	return h
+}
+
+// New is NewHost followed by setup, if not nil, and Init.
+func New(t testing.TB, c *sim.Controller, keys classic.KeyStore, setup func(*hcihost.Host)) *hcihost.Host {
+	t.Helper()
+	h := NewHost(t, c, keys)
 	if setup != nil {
 		setup(h)
 	}
