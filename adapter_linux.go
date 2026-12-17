@@ -10,6 +10,8 @@ import (
 	"fmt"
 
 	"github.com/godbus/dbus/v5"
+
+	"tinygo.org/x/bluetooth/classic/bluez"
 )
 
 const defaultAdapter = "hci0"
@@ -26,6 +28,8 @@ type Adapter struct {
 	defaultAdvertisement *Advertisement
 
 	connectHandler func(device Device, state ConnectionState)
+
+	classic *bluez.Host
 }
 
 // NewAdapter creates a new Adapter with the given ID.
