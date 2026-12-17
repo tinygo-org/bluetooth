@@ -20,6 +20,11 @@ import (
 type Host struct {
 	// Name, if set, is given to the adapter as its alias by Init.
 	Name string
+	// MTU is the largest packet Dial and Listen channels take. 0 keeps the
+	// kernel default of 672.
+	MTU int
+	// Secure makes Dial and Listen ask for an encrypted link.
+	Secure bool
 
 	bus     *dbus.Conn
 	adapter dbus.BusObject
