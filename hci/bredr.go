@@ -62,3 +62,11 @@ const (
 	EventUserConfirmationRequest = 0x33
 	EventSimplePairingComplete   = 0x36
 )
+
+// linkTypeACL is the link type of an ACL connection in a Connection Complete
+// event. See Core v5.4 Vol 4 Part E section 7.7.3.
+const linkTypeACL = 0x01
+
+// noHandle is outside the range of connection handles, which is 0x000 to
+// 0xEFF. See Core v5.4 Vol 4 Part E section 5.4.2.
+const noHandle = 0xffff
