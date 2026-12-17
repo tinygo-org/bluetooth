@@ -943,10 +943,12 @@ func (h *HCI) HostBufferSize(numACL uint16) error {
 	h.growReadBuffer(int(aclLen))
 
 	// The ACL packet length, the SCO packet length, the number of ACL packets
-	// and the number of SCO packets.
+	// and the number of SCO packets. The ESP32 refuses 0 SCO packets.
 	var b [7]byte
 	binary.LittleEndian.PutUint16(b[0:], aclLen)
+	b[2] = 0xff
 	binary.LittleEndian.PutUint16(b[3:], numACL)
+	b[5] = 1
 
 	status, _, err := h.sendCommand(OGFHostCtl<<OGFCommandPos|OCFHostBufferSize, b[:], nil)
 	if err != nil {
