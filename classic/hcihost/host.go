@@ -48,6 +48,17 @@ type Host struct {
 	// OnConnect is called for every new link before any data is passed on.
 	OnConnect func(*Conn)
 
+	// PINs are tried in turn for legacy pairing. The default is "0000".
+	PINs []string
+
+	// Pairable decides whether a device without a key may pair. Nil allows
+	// all. Must not block.
+	Pairable func(classic.Addr) bool
+
+	// PairAnew ignores the kept key of a device so that it pairs again, for a
+	// device that may have dropped ours.
+	PairAnew func(classic.Addr) bool
+
 	// Replace drops every other link before accepting this device.
 	Replace func(classic.Addr) bool
 
@@ -57,10 +68,16 @@ type Host struct {
 	// OnTurnedAway is told each device Admit refused. Must not block.
 	OnTurnedAway func(classic.Addr)
 
+	keysMu sync.Mutex // the key store need not be safe for concurrent use
+
 	mu      sync.Mutex
 	waiters []*waiter
 	conns   map[uint16]*Conn
 	classes map[classic.Addr]uint32 // devices asking to connect, for their Conn
+	pinTry  map[classic.Addr]int    // the PIN each device gets next
+	// anew is being paired again. Its key is withheld but kept until replaced.
+	anew    classic.Addr
+	anewSet bool
 	addr    classic.Addr
 }
 
@@ -136,6 +153,7 @@ func New(h *hci.HCI, keys classic.KeyStore) *Host {
 		Class:   classic.ClassAudioSource,
 		conns:   map[uint16]*Conn{},
 		classes: map[classic.Addr]uint32{},
+		pinTry:  map[classic.Addr]int{},
 	}
 	if h != nil {
 		h.SetEventHandler(x.handleEvent)
@@ -201,6 +219,7 @@ func (h *Host) Init() error {
 		op uint16
 		p  []byte
 	}{
+		{opWriteSimplePairingMode, []byte{1}},
 		{opWriteInquiryMode, []byte{2}}, // results with RSSI and names
 		{opWriteClassOfDevice, cod},
 		{opWriteLocalName, name},
@@ -223,6 +242,54 @@ const hostACLPackets = 8
 
 func (h *Host) admit(a classic.Addr) bool {
 	return h.Admit == nil || h.Admit(a)
+}
+
+func (h *Host) nextPIN(a classic.Addr) string {
+	pins := h.PINs
+	if len(pins) == 0 {
+		pins = []string{"0000"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	i := h.pinTry[a] % len(pins)
+	h.pinTry[a] = i + 1
+	pin := pins[i]
+	if len(pin) > 16 {
+		pin = pin[:16]
+	}
+	return pin
+}
+
+func (h *Host) pairable(a classic.Addr) bool {
+	if !h.admit(a) {
+		return false // turned away, so no pairing either
+	}
+	return h.Pairable == nil || h.Pairable(a)
+}
+
+// Paired reports whether a key is kept for a.
+func (h *Host) Paired(a classic.Addr) bool {
+	_, ok := h.key(a)
+	return ok
+}
+
+// Forget deletes the key kept for a, so that it pairs again.
+func (h *Host) Forget(a classic.Addr) {
+	h.keysMu.Lock()
+	defer h.keysMu.Unlock()
+	h.keys.DeleteKey(a)
+}
+
+func (h *Host) key(a classic.Addr) ([16]byte, bool) {
+	h.keysMu.Lock()
+	defer h.keysMu.Unlock()
+	return h.keys.Key(a)
+}
+
+func (h *Host) setKey(a classic.Addr, k [16]byte) {
+	h.keysMu.Lock()
+	defer h.keysMu.Unlock()
+	h.keys.SetKey(a, k)
 }
 
 // DropOthers closes every link but the one to a, waiting for each.
