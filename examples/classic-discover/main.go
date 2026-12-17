@@ -1,4 +1,4 @@
-//go:build tinygo
+//go:build tinygo || linux
 
 // This example finds Bluetooth Classic (BR/EDR) devices that are
 // discoverable, and prints them.
