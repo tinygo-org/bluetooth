@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"tinygo.org/x/bluetooth/classic/hcihost"
 	"tinygo.org/x/bluetooth/hci"
 )
 
@@ -29,6 +30,8 @@ type hciAdapter struct {
 	charWriteHandlers    []charWriteHandler
 
 	eventLoopStarted bool
+
+	classic *hcihost.Host
 
 	// Connection callbacks run on their own goroutine, so that a callback can
 	// call Connect while the event loop goes on.
