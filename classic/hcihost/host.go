@@ -159,10 +159,16 @@ func New(h *hci.HCI, keys classic.KeyStore) *Host {
 		classes: map[classic.Addr]uint32{},
 		pinTry:  map[classic.Addr]int{},
 	}
-	h.SetEventHandler(x.handleEvent)
-	h.SetClassicACLHandler(x.acl)
+	if h != nil {
+		h.SetEventHandler(x.handleEvent)
+		h.SetClassicACLHandler(x.acl)
+	}
 	return x
 }
+
+// ErrNoController is the error when the host has no controller, for example
+// because the adapter did not enable.
+var ErrNoController = errors.New("hcihost: no controller")
 
 // Addr is the controller address, after Init.
 func (h *Host) Addr() classic.Addr { return h.addr }
@@ -170,6 +176,9 @@ func (h *Host) Addr() classic.Addr { return h.addr }
 // Command sends a command and waits until the controller takes it. It returns
 // the return parameters after the status.
 func (h *Host) Command(op uint16, params []byte) ([]byte, error) {
+	if h.hci == nil {
+		return nil, ErrNoController
+	}
 	h.cmdMu.Lock()
 	defer h.cmdMu.Unlock()
 	status, n, err := h.hci.Command(op, params, h.resp[:])
@@ -194,6 +203,9 @@ func (h *Host) reply(op uint16, params []byte) {
 // Init sets up the BR/EDR side of the controller. Reset the controller and
 // set its event mask first. The adapter does both when it is enabled.
 func (h *Host) Init() error {
+	if h.hci == nil {
+		return ErrNoController
+	}
 	if err := h.hci.ReadBdAddr(); err != nil {
 		return err
 	}

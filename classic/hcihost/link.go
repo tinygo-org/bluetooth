@@ -307,4 +307,9 @@ func (c *Conn) Send(pdu []byte) error {
 }
 
 // MaxSend is the number of L2CAP bytes that fit in one ACL packet.
-func (h *Host) MaxSend() int { return int(h.hci.BREDRDataLength()) }
+func (h *Host) MaxSend() int {
+	if h.hci == nil {
+		return 0
+	}
+	return int(h.hci.BREDRDataLength())
+}
