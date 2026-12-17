@@ -3,6 +3,7 @@
 package bluetooth
 
 import (
+	"io"
 	"machine"
 
 	"log/slog"
@@ -57,7 +58,11 @@ func (a *Adapter) Enable() error {
 		return err
 	}
 
-	transport := &hciSPI{dev: dev}
+	rw, err := dev.HCIReadWriter()
+	if err != nil {
+		return err
+	}
+	transport := &hciSPI{dev: dev, rw: rw}
 
 	a.initStack(transport)
 	a.hci.SetMaxACLLength(cyw43439MaxACL)
@@ -88,6 +93,7 @@ var _ hci.Transport = (*hciSPI)(nil)
 
 type hciSPI struct {
 	dev *cyw43439.Device
+	rw  io.ReadWriter
 }
 
 func (h *hciSPI) StartRead() {
@@ -100,20 +106,11 @@ func (h *hciSPI) Buffered() int {
 	return h.dev.BufferedHCI()
 }
 
+// HCIReadWriter allocates, so Enable takes it once.
 func (h *hciSPI) Read(buf []byte) (int, error) {
-	r, err := h.dev.HCIReadWriter()
-	if err != nil {
-		return 0, err
-	}
-
-	return r.Read(buf)
+	return h.rw.Read(buf)
 }
 
 func (h *hciSPI) Write(buf []byte) (int, error) {
-	w, err := h.dev.HCIReadWriter()
-	if err != nil {
-		return 0, err
-	}
-
-	return w.Write(buf)
+	return h.rw.Write(buf)
 }
