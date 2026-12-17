@@ -1,4 +1,4 @@
-//go:build cyw43439 || hci
+//go:build cyw43439 || hci || (espradio && esp32)
 
 package bluetooth
 
