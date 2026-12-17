@@ -290,9 +290,13 @@ func (s *Source) stream(sess *avdtp.Session) (*avdtp.Stream, error) {
 				}
 			}
 			if err != nil {
-				if err == avdtp.Error(0x13) && sess.Stream() != nil {
-					// The speaker set up its own stream meanwhile.
-					return s.adopt(sess)
+				if err == avdtp.Error(0x13) {
+					// The speaker set up its own stream meanwhile. Its setup
+					// can arrive after this answer, so ask again if not yet.
+					if sess.Stream() != nil {
+						return s.adopt(sess)
+					}
+					return nil, ErrSinkBusy
 				}
 				lastErr = err
 				continue
