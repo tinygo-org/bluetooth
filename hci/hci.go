@@ -198,6 +198,7 @@ type aclConn struct {
 	handle     uint16
 	pending    uint16
 	dataLength DataLength
+	bredr      bool
 	rxLen      int
 	rx         [4 + MaxRxPayload]byte
 }
@@ -221,8 +222,13 @@ type HCI struct {
 	aclLen            uint16
 	maxPkt            uint16
 	pendingPkt        uint16
+	brACLLen          uint16
+	brMaxPkt          uint16
+	brPendingPkt      uint16
+	leShared          bool
 	conns             [MaxConnections]aclConn
 	numConns          int
+	droppedBREDR      uint16
 
 	// pollMu lets one goroutine poll at a time. mu guards the read buffer,
 	// the buffer counts, the connection table, the queues and the command
@@ -245,6 +251,7 @@ type HCI struct {
 
 	eventHandler   func(event uint8, params []byte) (bool, error)
 	leEventHandler func(subevent uint8, params []byte) (bool, error)
+	aclHandler     func(handle uint16, start bool, data []byte) error
 
 	// The timeouts and the delay between polls. A test shortens them so that
 	// a timeout path finishes at once. They are unexported, because the
@@ -324,6 +331,12 @@ func (h *HCI) SetEventHandler(fn func(event uint8, params []byte) (bool, error))
 	h.eventHandler = fn
 }
 
+// SetClassicACLHandler installs a handler for the ACL data of BR/EDR
+// connections. It gets each fragment as it arrives, and must copy the data.
+func (h *HCI) SetClassicACLHandler(fn func(handle uint16, start bool, data []byte) error) {
+	h.aclHandler = fn
+}
+
 // setLeEventHandler installs a handler for LE meta subevents that this package
 // does not handle itself. The handler returns true when it consumed the
 // subevent.
@@ -380,6 +393,8 @@ func newHCI(t Transport) *HCI {
 		pkt:             make([]byte, MaxPacketSize),
 		writebuf:        make([]byte, 256),
 		aclLen:          minACLLength,
+		brACLLen:        minACLLength,
+		droppedBREDR:    noHandle,
 		commandTimeout:  3 * time.Second,
 		responseTimeout: 10 * time.Second,
 		retryDelay:      5 * time.Millisecond,
@@ -636,9 +651,11 @@ func (h *HCI) reserveBuffer(handle uint16, tracked bool) error {
 			h.mu.Unlock()
 			return ErrDisconnected
 		}
-		if h.maxPkt == 0 || h.pendingPkt < h.maxPkt {
-			h.pendingPkt++
-			if c := h.findConn(handle); c != nil {
+		c := h.findConn(handle)
+		pending, maxPkt := h.pool(c)
+		if maxPkt == 0 || *pending < maxPkt {
+			*pending++
+			if c != nil {
 				c.pending++
 			}
 			h.mu.Unlock()
@@ -663,10 +680,22 @@ func (h *HCI) unreserveBuffer(handle uint16) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.pendingPkt -= min(1, h.pendingPkt)
-	if c := h.findConn(handle); c != nil {
+	c := h.findConn(handle)
+	pending, _ := h.pool(c)
+	*pending -= min(1, *pending)
+	if c != nil {
 		c.pending -= min(1, c.pending)
 	}
+}
+
+// pool returns the count of used controller buffers that a connection sends
+// against, and their number. The caller holds mu.
+func (h *HCI) pool(c *aclConn) (*uint16, uint16) {
+	if c != nil && c.bredr && !h.leShared {
+		return &h.brPendingPkt, h.brMaxPkt
+	}
+
+	return &h.pendingPkt, h.maxPkt
 }
 
 // findConn returns the entry of a connection. The caller holds mu, or is the
@@ -681,8 +710,18 @@ func (h *HCI) findConn(handle uint16) *aclConn {
 	return nil
 }
 
-// addConn tracks a connection. It returns false when the table is full.
+// addConn tracks an LE connection. It returns false when the table is full.
 func (h *HCI) addConn(handle uint16) bool {
+	return h.addConnType(handle, false)
+}
+
+// addBREDRConn tracks a BR/EDR ACL connection. It returns false when the
+// table is full.
+func (h *HCI) addBREDRConn(handle uint16) bool {
+	return h.addConnType(handle, true)
+}
+
+func (h *HCI) addConnType(handle uint16, bredr bool) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -698,6 +737,7 @@ func (h *HCI) addConn(handle uint16) bool {
 	c := &h.conns[h.numConns]
 	c.handle = handle
 	c.pending = 0
+	c.bredr = bredr
 	c.dataLength = DataLength{
 		MaxTxOctets: minDataLengthOctets,
 		MaxTxTime:   minDataLengthTime,
@@ -722,13 +762,22 @@ func (h *HCI) removeConn(handle uint16) {
 		return
 	}
 
-	h.pendingPkt -= min(c.pending, h.pendingPkt)
+	pending, _ := h.pool(c)
+	*pending -= min(c.pending, *pending)
 
 	h.numConns--
 	*c = h.conns[h.numConns]
 	h.conns[h.numConns].handle = 0
 	h.conns[h.numConns].pending = 0
+	h.conns[h.numConns].bredr = false
 	h.conns[h.numConns].rxLen = 0
+}
+
+// isBREDR reports whether a handle is a tracked BR/EDR connection. The caller
+// holds mu, or is the poller.
+func (h *HCI) isBREDR(handle uint16) bool {
+	c := h.findConn(handle)
+	return c != nil && c.bredr
 }
 
 // DataLength returns the data length of a connection, as last reported by a
@@ -832,9 +881,71 @@ func (h *HCI) ReadLEBufferSize() error {
 
 		pktLen = binary.LittleEndian.Uint16(resp[0:])
 		maxPkt = binary.LittleEndian.Uint16(resp[3:])
+
+		h.mu.Lock()
+		h.leShared = true
+		h.mu.Unlock()
+		h.setBREDRBufferSize(pktLen, maxPkt)
 	}
 
 	h.setBufferSize(pktLen, maxPkt)
+
+	return nil
+}
+
+// ReadBufferSize reads the size and number of the controller BR/EDR ACL
+// buffers. See Core v5.4 Vol 4 Part E section 7.4.5.
+func (h *HCI) ReadBufferSize() error {
+	// The ACL packet length, the SCO packet length, the number of ACL packets
+	// and the number of SCO packets.
+	var resp [7]byte
+	_, n, err := h.sendCommand(OGFInfoParam<<OGFCommandPos|OCFReadBufferSize, nil, resp[:])
+	if err != nil {
+		return err
+	}
+	if n < 7 {
+		return ErrInvalidPacket
+	}
+
+	h.setBREDRBufferSize(binary.LittleEndian.Uint16(resp[0:]), binary.LittleEndian.Uint16(resp[3:]))
+
+	return nil
+}
+
+func (h *HCI) setBREDRBufferSize(pktLen, maxPkt uint16) {
+	pktLen = max(pktLen, minACLLength)
+	pktLen = min(pktLen, uint16(len(h.writebuf)-5))
+
+	h.txMu.Lock()
+	h.brACLLen = pktLen
+	h.txMu.Unlock()
+
+	h.mu.Lock()
+	h.brMaxPkt = maxPkt
+	h.mu.Unlock()
+}
+
+// MaxACLRxLength is the largest ACL data length that the host accepts. A
+// packet of this size fits in the read buffer.
+const MaxACLRxLength = MaxPacketSize - 5
+
+// HostBufferSize tells the controller the size and number of the host ACL
+// buffers, so that it splits BR/EDR data into packets that fit. See Core v5.4
+// Vol 4 Part E section 7.3.39.
+func (h *HCI) HostBufferSize(numACL uint16) error {
+	// The ACL packet length, the SCO packet length, the number of ACL packets
+	// and the number of SCO packets.
+	var b [7]byte
+	binary.LittleEndian.PutUint16(b[0:], MaxACLRxLength)
+	binary.LittleEndian.PutUint16(b[3:], numACL)
+
+	status, _, err := h.sendCommand(OGFHostCtl<<OGFCommandPos|OCFHostBufferSize, b[:], nil)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return ErrCommandFailed
+	}
 
 	return nil
 }
@@ -1119,12 +1230,16 @@ func (h *HCI) SendACLPacket(handle, cid uint16, data []byte) error {
 
 	h.mu.Lock()
 	tracked := h.findConn(handle) != nil
+	aclLen := h.aclLen
+	if h.isBREDR(handle) {
+		aclLen = h.brACLLen
+	}
 	h.mu.Unlock()
 
 	total := len(hdr) + len(data)
 	flags := uint16(aclFirstNonFlushable)
 	for sent := 0; sent < total; {
-		n := min(total-sent, int(h.aclLen))
+		n := min(total-sent, int(aclLen))
 
 		h.writebuf[0] = PacketACLData
 		binary.LittleEndian.PutUint16(h.writebuf[1:], handle&0x0fff|flags)
@@ -1181,6 +1296,16 @@ func (h *HCI) handleACLData(buf []byte) error {
 	data := buf[4 : 4+dlen]
 
 	c := h.findConn(handle)
+
+	// A BR/EDR link carries L2CAP with its own channels and MTU, so its
+	// fragments go to the classic stack as they are.
+	if c != nil && c.bredr {
+		if h.aclHandler == nil {
+			return nil
+		}
+
+		return h.aclHandler(handle, hdr&0x3000 != aclContinuing, data)
+	}
 
 	if hdr&0x3000 == aclContinuing {
 		if c == nil || c.rxLen == 0 {
@@ -1289,7 +1414,18 @@ func (h *HCI) handleEventData(buf []byte) error {
 			return ErrInvalidPacket
 		}
 
-		handle := binary.LittleEndian.Uint16(buf[3:])
+		handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+		h.mu.Lock()
+		bredr := h.isBREDR(handle) || handle == h.droppedBREDR
+		if handle == h.droppedBREDR {
+			h.droppedBREDR = noHandle
+		}
+		h.mu.Unlock()
+		if bredr {
+			h.removeConn(handle)
+			return h.otherEvent(evt, buf)
+		}
+
 		h.removeConn(handle)
 		h.att.removeConnection(handle)
 		h.l2cap.removeConnection(handle)
@@ -1309,6 +1445,37 @@ func (h *HCI) handleEventData(buf []byte) error {
 		if debug {
 			println("EventEncryptionChange")
 		}
+
+		if len(buf) >= 5 && h.isBREDR(binary.LittleEndian.Uint16(buf[3:])&0x0fff) {
+			return h.otherEvent(evt, buf)
+		}
+
+	case EventConnComplete:
+		if debug {
+			println("EventConnComplete", hex.EncodeToString(buf))
+		}
+
+		// The status, handle, address, link type and encryption mode. See
+		// Core v5.4 Vol 4 Part E section 7.7.3.
+		if len(buf) < 13 {
+			return ErrInvalidPacket
+		}
+
+		if buf[2] == 0 && buf[11] == linkTypeACL {
+			handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+			if !h.addBREDRConn(handle) {
+				// The table is full, so drop the link and report it as failed.
+				buf[2] = StatusConnectionLimitExceeded
+				h.mu.Lock()
+				h.droppedBREDR = handle
+				h.mu.Unlock()
+				if err := h.disconnectWithoutResponse(handle, ReasonLowResources); err != nil {
+					return err
+				}
+			}
+		}
+
+		return h.otherEvent(evt, buf)
 
 	case EventCmdComplete:
 		if len(buf) < 6 || int(plen)+2 > len(buf) {
@@ -1585,18 +1752,22 @@ func (h *HCI) handleEventData(buf []byte) error {
 		return ErrUnknownEvent
 
 	default:
-		if h.eventHandler != nil {
-			handled, err := h.eventHandler(evt, buf[2:])
-			if err != nil {
-				return err
-			}
-			if handled {
-				return nil
-			}
-		}
+		return h.otherEvent(evt, buf)
 	}
 
 	return nil
+}
+
+// otherEvent hands an event that this package does not handle itself to the
+// event handler.
+func (h *HCI) otherEvent(evt uint8, buf []byte) error {
+	if h.eventHandler == nil {
+		return nil
+	}
+
+	_, err := h.eventHandler(evt, buf[2:])
+
+	return err
 }
 
 func (h *HCI) handleNumCompPkts(buf []byte) error {
@@ -1627,10 +1798,12 @@ func (h *HCI) releaseCompleted(buf []byte) error {
 		handle := binary.LittleEndian.Uint16(buf[3+i*4:]) & 0x0fff
 		n := binary.LittleEndian.Uint16(buf[5+i*4:])
 
-		if conn := h.findConn(handle); conn != nil {
+		conn := h.findConn(handle)
+		if conn != nil {
 			conn.pending -= min(n, conn.pending)
 		}
-		h.pendingPkt -= min(n, h.pendingPkt)
+		pending, _ := h.pool(conn)
+		*pending -= min(n, *pending)
 	}
 
 	if debug {
