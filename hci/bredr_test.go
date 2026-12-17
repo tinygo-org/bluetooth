@@ -328,3 +328,35 @@ func TestSetMaxACLLength(t *testing.T) {
 		t.Errorf("ACLDataLength = %d; want %d", s.HCI.ACLDataLength(), minACLLength)
 	}
 }
+
+func TestHostBufferSizeTakesTheControllerLength(t *testing.T) {
+	f := &fakeTransport{replies: [][]byte{
+		// ACL length 1021, SCO length 64, 8 ACL packets, 0 SCO packets.
+		commandComplete(OpCode(OGFInfoParam, OCFReadBufferSize), 0, 0xfd, 0x03, 0x40, 0x08, 0x00, 0x00, 0x00),
+		commandComplete(OpCode(OGFHostCtl, OCFHostBufferSize), 0),
+	}}
+	s := newTestStack(f)
+	if err := s.HCI.ReadBufferSize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.HCI.HostBufferSize(4); err != nil {
+		t.Fatal(err)
+	}
+	wantCommand(t, f, 1, OpCode(OGFHostCtl, OCFHostBufferSize), 0xfd, 0x03, 0, 4, 0, 0, 0)
+
+	// A packet with 858 bytes of data, as the CYW43439 sends, arrives whole.
+	s.HCI.addBREDRConn(testBREDRHandle)
+	var got []byte
+	s.HCI.SetClassicACLHandler(func(handle uint16, start bool, data []byte) error {
+		got = append(got, data...)
+		return nil
+	})
+	pdu := l2capPDU(0x0040, testData(854))
+	f.rx = append(f.rx, aclFragment(testBREDRHandle, aclStart, pdu))
+	if err := s.HCI.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, pdu) {
+		t.Fatalf("got %d bytes; want %d", len(got), len(pdu))
+	}
+}
