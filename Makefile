@@ -86,6 +86,14 @@ smoketest-tinygo:
 	@md5sum test.uf2
 	$(TINYGO) build -o test.uf2 -size=short -target=pico-w	./examples/discover
 	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w	./examples/classic-discover
+	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w	./examples/classic-speaker
+	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w	./examples/classic-sink
+	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=circuitplay-express -tags="hci hci_uart" ./examples/classic-discover
+	@md5sum test.uf2
 	$(TINYGO) build -o test.uf2 -size=short -target=badger2040-w	./examples/advertisement
 	@md5sum test.uf2
 	$(TINYGO) build -o test.bin -size=short -target=xiao-esp32c3	./examples/advertisement
@@ -119,6 +127,13 @@ smoketest-hci:
 	$(TINYGO) build -o test.uf2 -size=short -target=pico-w                ./examples/discover
 	@md5sum test.uf2
 	$(TINYGO) build -o test.uf2 -size=short -target=badger2040-w          ./examples/advertisement
+	@md5sum test.uf2
+	# Bluetooth Classic on cyw43439
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w                ./examples/classic-discover
+	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w                ./examples/classic-speaker
+	@md5sum test.uf2
+	$(TINYGO) build -o test.uf2 -size=short -target=pico2-w               ./examples/classic-sink
 	@md5sum test.uf2
 	# espradio
 	$(TINYGO) build -o test.bin -size=short -target=xiao-esp32c3          ./examples/discover
