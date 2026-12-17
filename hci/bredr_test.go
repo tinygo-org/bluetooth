@@ -286,7 +286,7 @@ func TestHostBufferSize(t *testing.T) {
 	if err := s.HCI.HostBufferSize(4); err != nil {
 		t.Fatalf("HostBufferSize: %v", err)
 	}
-	wantCommand(t, f, 0, opcode, byte(MaxACLRxLength), byte(MaxACLRxLength>>8), 0, 4, 0, 0, 0)
+	wantCommand(t, f, 0, opcode, byte(MaxACLRxLength), byte(MaxACLRxLength>>8), 0xff, 4, 0, 1, 0)
 
 	f = &fakeTransport{replies: [][]byte{commandComplete(opcode, 0x12)}}
 	s = newTestStack(f)
@@ -342,7 +342,7 @@ func TestHostBufferSizeTakesTheControllerLength(t *testing.T) {
 	if err := s.HCI.HostBufferSize(4); err != nil {
 		t.Fatal(err)
 	}
-	wantCommand(t, f, 1, OpCode(OGFHostCtl, OCFHostBufferSize), 0xfd, 0x03, 0, 4, 0, 0, 0)
+	wantCommand(t, f, 1, OpCode(OGFHostCtl, OCFHostBufferSize), 0xfd, 0x03, 0xff, 4, 0, 1, 0)
 
 	// A packet with 858 bytes of data, as the CYW43439 sends, arrives whole.
 	s.HCI.addBREDRConn(testBREDRHandle)
