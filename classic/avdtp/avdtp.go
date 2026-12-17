@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"tinygo.org/x/bluetooth/classic/internal/wait"
 	"tinygo.org/x/bluetooth/classic/l2cap"
 	"tinygo.org/x/bluetooth/classic/sbc"
 )
@@ -482,7 +483,7 @@ func (a *Agent) accept(ch *l2cap.Channel) {
 }
 
 func (a *Agent) newSession(ch *l2cap.Channel) *Session {
-	s := &Session{a: a, sig: ch, pending: map[byte]chan []byte{}, done: make(chan struct{})}
+	s := &Session{a: a, sig: ch, done: make(chan struct{})}
 	a.sessions[ch.Link()] = s
 	return s
 }
@@ -524,13 +525,13 @@ type Session struct {
 	a   *Agent
 	sig *l2cap.Channel
 
-	mu      sync.Mutex
-	label   byte
-	pending map[byte]chan []byte
-	stream  *Stream
-	done    chan struct{}
-	txMu    sync.Mutex
-	tx      [64]byte
+	mu     sync.Mutex
+	label  byte
+	calls  wait.Calls
+	stream *Stream
+	done   chan struct{}
+	txMu   sync.Mutex
+	tx     [64]byte
 }
 
 // Done is closed when the session ends.
@@ -572,11 +573,10 @@ func (s *Session) run() {
 			continue
 		}
 		s.mu.Lock()
-		ch := s.pending[label]
-		delete(s.pending, label)
+		c := s.calls.Take(label)
 		s.mu.Unlock()
-		if ch != nil {
-			ch <- p
+		if c != nil {
+			c.C <- p
 		}
 	}
 }
@@ -611,11 +611,10 @@ func (s *Session) reply(label, typ, signal byte, params []byte) {
 
 // request sends a command and returns its answer's parameters.
 func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
-	ch := make(chan []byte, 1)
 	s.mu.Lock()
 	label := s.label
 	s.label = (s.label + 1) & 0x0F
-	s.pending[label] = ch
+	c := s.calls.Add(label)
 	s.mu.Unlock()
 	s.txMu.Lock()
 	b := append(s.tx[:0], label<<4|msgCommand, signal)
@@ -623,12 +622,15 @@ func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
 	err := s.send(b)
 	s.txMu.Unlock()
 	if err != nil {
+		s.drop(label, c)
 		return nil, err
 	}
-	t := time.NewTimer(5 * time.Second)
-	defer t.Stop()
+	defer c.T.Stop()
 	select {
-	case p := <-ch:
+	case p := <-c.C:
+		s.mu.Lock()
+		s.calls.Put(c)
+		s.mu.Unlock()
 		if len(p) < 2 || p[1]&0x3F != signal {
 			debugf("answer to signal", signal, p)
 			return nil, errBadMsg
@@ -650,14 +652,23 @@ func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
 			debugf("refusal of signal", signal, p)
 			return nil, errBadMsg
 		}
-	case <-t.C:
-		s.mu.Lock()
-		delete(s.pending, label)
-		s.mu.Unlock()
+	case <-c.T.Start(5 * time.Second):
+		s.drop(label, c)
 		return nil, errTimeout
 	case <-s.done:
 		return nil, ErrClosed
 	}
+}
+
+// drop ends a request that got no answer. If run took it already, an answer
+// may still come, so it is not used again.
+func (s *Session) drop(label byte, c *wait.Call) {
+	s.mu.Lock()
+	if s.calls.At(label) == c {
+		s.calls.Take(label)
+		s.calls.Put(c)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Session) endpoint(seid byte) *Endpoint {

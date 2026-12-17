@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tinygo.org/x/bluetooth/classic/internal/wait"
 	"tinygo.org/x/bluetooth/classic/l2cap"
 )
 
@@ -142,7 +143,7 @@ func (a *Agent) accept(ch *l2cap.Channel) {
 }
 
 func (a *Agent) newSession(ch *l2cap.Channel) *Session {
-	s := &Session{a: a, ch: ch, pending: map[byte]chan []byte{}, done: make(chan struct{}), watchLabel: -1, theirWatch: -1, lastVolume: -1}
+	s := &Session{a: a, ch: ch, done: make(chan struct{}), watchLabel: -1, theirWatch: -1, lastVolume: -1}
 	a.sessions[ch.Link()] = s
 	return s
 }
@@ -206,7 +207,7 @@ type Session struct {
 
 	mu         sync.Mutex
 	label      byte
-	pending    map[byte]chan []byte
+	calls      wait.Calls
 	watchLabel int // our volume registration with them (-1: none)
 	lastVolume int // their volume as last heard (-1: not yet)
 	theirWatch int // their volume registration with us (-1: none)
@@ -275,41 +276,51 @@ func (s *Session) send(label byte, response, ipid bool, frame []byte) error {
 	return s.ch.Send(b)
 }
 
-// vendor builds a vendor-dependent AV/C frame for an AVRCP PDU.
-func vendor(ctype, pdu byte, params ...byte) []byte {
-	f := []byte{ctype, panel, opVendor, btSIG[0], btSIG[1], btSIG[2], pdu, 0, byte(len(params) >> 8), byte(len(params))}
-	return append(f, params...)
+// noPDU marks an AV/C frame that is not vendor dependent.
+const noPDU = -1
+
+// sendAVC sends an AV/C frame. For pdu >= 0 it is a vendor dependent frame for
+// that AVRCP PDU, and the operands are its parameters.
+func (s *Session) sendAVC(label byte, response bool, ctype, op byte, pdu int, operands ...byte) error {
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	b0 := label << 4
+	if response {
+		b0 |= 0x02
+	}
+	b := append(s.tx[:0], b0, pidAVRCP>>8, pidAVRCP&0xFF, ctype, panel, op)
+	if pdu >= 0 {
+		b = append(b, btSIG[0], btSIG[1], btSIG[2], byte(pdu), 0, byte(len(operands)>>8), byte(len(operands)))
+	}
+	b = append(b, operands...)
+	return s.ch.Send(b)
 }
 
 // command answers a command from the other device.
 func (s *Session) command(label, ctype, op byte, operands []byte) {
-	reply := func(rtype byte, ops ...byte) {
-		f := append([]byte{rtype, panel, op}, ops...)
-		_ = s.send(label, true, false, f)
-	}
 	switch op {
 	case opUnitInfo:
-		reply(rsStable, 0x07, panel, 0xFF, 0xFF, 0xFF)
+		_ = s.sendAVC(label, true, rsStable, op, noPDU, 0x07, panel, 0xFF, 0xFF, 0xFF)
 	case opSubunitInfo:
-		reply(rsStable, 0x07, panel, 0xFF, 0xFF, 0xFF)
+		_ = s.sendAVC(label, true, rsStable, op, noPDU, 0x07, panel, 0xFF, 0xFF, 0xFF)
 	case opPassThrough:
 		if len(operands) < 2 || s.a.OnButton == nil {
-			reply(rsNotImpl, operands...)
+			_ = s.sendAVC(label, true, rsNotImpl, op, noPDU, operands...)
 			return
 		}
-		reply(rsAccepted, operands...)
+		_ = s.sendAVC(label, true, rsAccepted, op, noPDU, operands...)
 		b, pressed := Button(operands[0]&0x7F), operands[0]&0x80 == 0
 		go s.a.OnButton(s, b, pressed)
 	case opVendor:
 		s.vendorCommand(label, ctype, operands)
 	default:
-		reply(rsNotImpl, operands...)
+		_ = s.sendAVC(label, true, rsNotImpl, op, noPDU, operands...)
 	}
 }
 
 func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 	if len(ops) < 7 || ops[0] != btSIG[0] || ops[1] != btSIG[1] || ops[2] != btSIG[2] {
-		_ = s.send(label, true, false, append([]byte{rsNotImpl, panel, opVendor}, ops...))
+		_ = s.sendAVC(label, true, rsNotImpl, opVendor, noPDU, ops...)
 		return
 	}
 	pdu := ops[3]
@@ -318,50 +329,47 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 	if n < len(params) {
 		params = params[:n]
 	}
-	answer := func(rtype byte, ps ...byte) {
-		_ = s.send(label, true, false, vendor(rtype, pdu, ps...))
-	}
 	hasVolume := s.a.OnSetVolume != nil
 	switch pdu {
 	case pduGetCapabilities:
 		if len(params) < 1 {
-			answer(rsRejected, 0x01) // invalid parameter
+			_ = s.sendAVC(label, true, rsRejected, opVendor, int(pdu), 0x01) // invalid parameter
 			return
 		}
 		switch params[0] {
 		case 0x02: // company IDs
-			answer(rsStable, 0x02, 1, btSIG[0], btSIG[1], btSIG[2])
+			_ = s.sendAVC(label, true, rsStable, opVendor, int(pdu), 0x02, 1, btSIG[0], btSIG[1], btSIG[2])
 		case 0x03: // events
 			if hasVolume {
-				answer(rsStable, 0x03, 1, EventVolumeChanged)
+				_ = s.sendAVC(label, true, rsStable, opVendor, int(pdu), 0x03, 1, EventVolumeChanged)
 			} else {
-				answer(rsStable, 0x03, 0)
+				_ = s.sendAVC(label, true, rsStable, opVendor, int(pdu), 0x03, 0)
 			}
 		default:
-			answer(rsRejected, 0x01)
+			_ = s.sendAVC(label, true, rsRejected, opVendor, int(pdu), 0x01)
 		}
 	case pduRegisterNotify:
 		if len(params) < 1 || params[0] != EventVolumeChanged || !hasVolume {
-			answer(rsRejected, 0x01)
+			_ = s.sendAVC(label, true, rsRejected, opVendor, int(pdu), 0x01)
 			return
 		}
 		s.mu.Lock()
 		s.theirWatch = int(label)
 		s.mu.Unlock()
-		answer(rsInterim, EventVolumeChanged, s.a.Volume())
+		_ = s.sendAVC(label, true, rsInterim, opVendor, int(pdu), EventVolumeChanged, s.a.Volume())
 	case pduSetAbsVolume:
 		if !hasVolume || len(params) < 1 {
-			answer(rsNotImpl)
+			_ = s.sendAVC(label, true, rsNotImpl, opVendor, int(pdu))
 			return
 		}
 		v := params[0] & MaxVolume
 		s.a.mu.Lock()
 		s.a.volume = v
 		s.a.mu.Unlock()
-		answer(rsAccepted, v)
+		_ = s.sendAVC(label, true, rsAccepted, opVendor, int(pdu), v)
 		go s.a.OnSetVolume(v)
 	default:
-		answer(rsRejected, 0x00) // invalid command
+		_ = s.sendAVC(label, true, rsRejected, opVendor, int(pdu), 0x00) // invalid command
 	}
 }
 
@@ -371,7 +379,7 @@ func (s *Session) volumeChanged(v byte) {
 	s.theirWatch = -1 // it registers again for the next change
 	s.mu.Unlock()
 	if l >= 0 {
-		_ = s.send(byte(l), true, false, vendor(rsChanged, pduRegisterNotify, EventVolumeChanged, v))
+		_ = s.sendAVC(byte(l), true, rsChanged, opVendor, pduRegisterNotify, EventVolumeChanged, v)
 	}
 }
 
@@ -379,10 +387,7 @@ func (s *Session) volumeChanged(v byte) {
 func (s *Session) response(label byte, frame []byte) {
 	s.mu.Lock()
 	watch := s.watchLabel == int(label)
-	ch := s.pending[label]
-	if ch != nil {
-		delete(s.pending, label)
-	}
+	c := s.calls.Take(label)
 	s.mu.Unlock()
 	if watch && frame[0]&0x0F == rsChanged {
 		// Their volume changed: report it and register again.
@@ -415,8 +420,8 @@ func (s *Session) response(label byte, frame []byte) {
 		}
 		return
 	}
-	if ch != nil {
-		ch <- append([]byte(nil), frame...)
+	if c != nil {
+		c.C <- frame
 	}
 }
 
@@ -432,27 +437,40 @@ func vendorParams(f []byte) ([]byte, bool) {
 	return p, true
 }
 
+// drop ends a request that got no answer. If response took it already, an
+// answer may still come, so it is not used again.
+func (s *Session) drop(label byte, c *wait.Call) {
+	s.mu.Lock()
+	if s.calls.At(label) == c {
+		s.calls.Take(label)
+		s.calls.Put(c)
+	}
+	s.mu.Unlock()
+}
+
 // request sends a command and waits for its answer; keep keeps the label for notifications.
-func (s *Session) request(frame []byte, keep bool) (byte, []byte, error) {
-	ch := make(chan []byte, 1)
+func (s *Session) request(keep bool, ctype, op byte, pdu int, operands ...byte) (byte, []byte, error) {
 	s.mu.Lock()
 	label := s.label
-	for i := 0; i < 16 && (s.pending[label] != nil || s.watchLabel == int(label)); i++ {
+	for i := 0; i < 16 && (s.calls.At(label) != nil || s.watchLabel == int(label)); i++ {
 		label = (label + 1) & 0x0F
 	}
 	s.label = (label + 1) & 0x0F
-	s.pending[label] = ch
+	c := s.calls.Add(label)
 	if keep {
 		s.watchLabel = int(label)
 	}
 	s.mu.Unlock()
-	if err := s.send(label, false, false, frame); err != nil {
+	if err := s.sendAVC(label, false, ctype, op, pdu, operands...); err != nil {
+		s.drop(label, c)
 		return label, nil, err
 	}
-	t := time.NewTimer(3 * time.Second)
-	defer t.Stop()
+	defer c.T.Stop()
 	select {
-	case f := <-ch:
+	case f := <-c.C:
+		s.mu.Lock()
+		s.calls.Put(c)
+		s.mu.Unlock()
 		switch f[0] & 0x0F {
 		case rsNotImpl:
 			return label, f, ErrNotImplemented
@@ -460,10 +478,8 @@ func (s *Session) request(frame []byte, keep bool) (byte, []byte, error) {
 			return label, f, ErrRejected
 		}
 		return label, f, nil
-	case <-t.C:
-		s.mu.Lock()
-		delete(s.pending, label)
-		s.mu.Unlock()
+	case <-c.T.Start(3 * time.Second):
+		s.drop(label, c)
 		return label, nil, errTimeout
 	case <-s.done:
 		return label, nil, ErrClosed
@@ -473,7 +489,7 @@ func (s *Session) request(frame []byte, keep bool) (byte, []byte, error) {
 // Press presses and releases a button on the other device.
 func (s *Session) Press(b Button) error {
 	for _, state := range []byte{0x00, 0x80} {
-		if _, _, err := s.request([]byte{ctControl, panel, opPassThrough, state | byte(b), 0}, false); err != nil {
+		if _, _, err := s.request(false, ctControl, opPassThrough, noPDU, state|byte(b), 0); err != nil {
 			return err
 		}
 	}
@@ -482,7 +498,7 @@ func (s *Session) Press(b Button) error {
 
 // Events lists the events the other device supports.
 func (s *Session) Events() ([]byte, error) {
-	_, f, err := s.request(vendor(ctStatus, pduGetCapabilities, 0x03), false)
+	_, f, err := s.request(false, ctStatus, opVendor, pduGetCapabilities, 0x03)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +528,7 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 	if v > MaxVolume {
 		v = MaxVolume
 	}
-	_, f, err := s.request(vendor(ctControl, pduSetAbsVolume, v), false)
+	_, f, err := s.request(false, ctControl, opVendor, pduSetAbsVolume, v)
 	if err != nil {
 		return 0, err
 	}
@@ -525,7 +541,7 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 
 // WatchVolume registers for volume changes (see Agent.OnVolume) and returns the volume now.
 func (s *Session) WatchVolume() (byte, error) {
-	_, f, err := s.request(vendor(ctNotify, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0), true)
+	_, f, err := s.request(true, ctNotify, opVendor, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0)
 	if err != nil {
 		s.mu.Lock()
 		s.watchLabel = -1
