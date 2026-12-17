@@ -1,6 +1,6 @@
 module tinygo.org/x/bluetooth
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/go-ole/go-ole v1.2.6
@@ -11,7 +11,7 @@ require (
 	golang.org/x/crypto v0.26.0
 	golang.org/x/sys v0.23.0
 	tinygo.org/x/drivers v0.37.0
-	tinygo.org/x/espradio v0.6.1-0.20261204152900-af6a6ff798ff
+	tinygo.org/x/espradio v0.6.1-0.20261217203256-b44ba5db6fa3
 	tinygo.org/x/tinyfont v0.6.0
 	tinygo.org/x/tinyterm v0.5.0
 )
@@ -19,7 +19,7 @@ require (
 require (
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 // indirect
 	github.com/sirupsen/logrus v1.9.3 // indirect
-	github.com/soypat/lneto v0.4.0 // indirect
+	github.com/soypat/lneto v0.4.1-0.20261215172149-d121c124f3d9 // indirect
 	github.com/soypat/seqs v0.0.0-20260125140838-2c1c6b1bd69e // indirect
 	github.com/tinygo-org/pio v0.3.0 // indirect
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
