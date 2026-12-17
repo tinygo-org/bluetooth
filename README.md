@@ -12,7 +12,7 @@ By using [TinyGo](https://tinygo.org/), it can also be used running "bare metal"
 
 The Go Bluetooth package can be used to create both Bluetooth Low Energy Centrals as well as to create Bluetooth Low Energy Peripherals.
 
-It also has support for [Bluetooth Classic](#bluetooth-classic) (BR/EDR) on Linux and on boards with an HCI co-processor, including A2DP audio on the Raspberry Pi Pico W.
+It also has support for [Bluetooth Classic](#bluetooth-classic) (BR/EDR) on Linux, on the ESP32 and on boards with an HCI co-processor, including A2DP audio on the Raspberry Pi Pico W and the ESP32.
 
 > [!IMPORTANT]
 > You can help TinyGo with a financial contribution using OpenCollective. Please see https://opencollective.com/tinygo for more information. Thank you!
@@ -141,15 +141,15 @@ The packages in `classic/` add Bluetooth Classic (BR/EDR). The stack is a port o
 | `classic/bluez` | Discovery, pairing and L2CAP channels on Linux |
 | `classic/sim` | A simulated controller for tests |
 
-|                    | Linux              | CYW43439 (RP2040-W) | Other HCI boards   |
-| ------------------ | ------------------ | ------------------- | ------------------ |
-| API used           | BlueZ and sockets  | HCI                 | HCI                |
-| Discovery          | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
-| Pairing            | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
-| L2CAP channels     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: |
-| A2DP source, sink  | :x:                | :heavy_check_mark:  | :heavy_check_mark: |
+|                    | Linux              | CYW43439 (RP2040-W) | ESP32              | Other HCI boards   |
+| ------------------ | ------------------ | ------------------- | ------------------ | ------------------ |
+| API used           | BlueZ and sockets  | HCI                 | HCI (espradio)     | HCI                |
+| Discovery          | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: |
+| Pairing            | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: |
+| L2CAP channels     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: |
+| A2DP source, sink  | :x:                | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: |
 
-Only the Pico W is tested on hardware. Other HCI boards build, but their controller must support BR/EDR. Most only support Bluetooth Low Energy.
+Only the Pico W and the ESP32 are tested on hardware. Other HCI boards build, but their controller must support BR/EDR. Most only support Bluetooth Low Energy. The ESP32-C3 and ESP32-S3 do not have BR/EDR.
 
 `Adapter.Classic` gives the Bluetooth Classic host of the adapter. On HCI boards it shares the controller with Bluetooth Low Energy, so both work at the same time. This example finds devices near you:
 

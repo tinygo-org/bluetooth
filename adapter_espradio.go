@@ -57,9 +57,13 @@ type hciVHCI struct {
 func (h *hciVHCI) StartRead() { runtime.Gosched() }
 func (h *hciVHCI) EndRead()   {}
 
+// Buffered caps what one read takes. The VHCI ring is a byte stream, so a
+// smaller read is fine, and hci reads a whole Buffered at once.
 func (h *hciVHCI) Buffered() int {
-	return h.t.Buffered()
+	return min(h.t.Buffered(), vhciReadMax)
 }
+
+const vhciReadMax = 256
 
 func (h *hciVHCI) Read(buf []byte) (int, error) {
 	return h.t.Read(buf)
