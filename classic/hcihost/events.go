@@ -51,7 +51,9 @@ func (h *Host) next(w *waiter, d time.Duration) ([]byte, error) {
 func (h *Host) handleEvent(code byte, p []byte) (bool, error) {
 	if f := h.OnLinkEvent; f != nil {
 		switch code {
-		case hci.EventConnRequest, hci.EventConnComplete, hci.EventDisconnComplete:
+		case hci.EventConnRequest, hci.EventConnComplete, hci.EventDisconnComplete,
+			hci.EventPINCodeRequest, hci.EventLinkKeyRequest, hci.EventLinkKeyNotification,
+			hci.EventIOCapabilityRequest, hci.EventSimplePairingComplete:
 			f(code, p)
 		}
 	}
@@ -79,6 +81,10 @@ func (h *Host) handleEvent(code byte, p []byte) (bool, error) {
 	case hci.EventModeChange:
 		if len(p) >= 6 && h.OnModeChange != nil {
 			h.OnModeChange(le16(p[1:])&0x0FFF, p[0], p[3], le16(p[4:]))
+		}
+	default:
+		if len(p) >= 6 {
+			h.pairingEvent(code, p)
 		}
 	}
 

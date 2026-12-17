@@ -16,6 +16,16 @@ const (
 	opAcceptConnection         = linkCtl | hci.OCFAcceptConnRequest
 	opRejectConnection         = linkCtl | hci.OCFRejectConnRequest
 	opRemoteNameRequest        = linkCtl | hci.OCFRemoteNameRequest
+	opLinkKeyReply             = linkCtl | hci.OCFLinkKeyReply
+	opLinkKeyNegativeReply     = linkCtl | hci.OCFLinkKeyNegativeReply
+	opPINCodeReply             = linkCtl | hci.OCFPINCodeReply
+	opPINCodeNegativeReply     = linkCtl | hci.OCFPINCodeNegativeReply
+	opAuthenticationRequest    = linkCtl | hci.OCFAuthenticationRequested
+	opSetConnectionEncrypt     = linkCtl | hci.OCFSetConnEncryption
+	opIOCapabilityReply        = linkCtl | hci.OCFIOCapabilityReply
+	opUserConfirmationReply    = linkCtl | hci.OCFUserConfirmReply
+	opUserConfirmationNeg      = linkCtl | hci.OCFUserConfirmNegativeReply
+	opIOCapabilityNegReply     = linkCtl | hci.OCFIOCapabilityNegativeReply
 	opSniffMode                = policy | hci.OCFSniffMode
 	opExitSniffMode            = policy | hci.OCFExitSniffMode
 	opSwitchRole               = policy | hci.OCFSwitchRole
@@ -31,5 +41,6 @@ const (
 	opWriteInquiryScanType     = hostCtl | hci.OCFWriteInquiryScanType
 	opWriteInquiryMode         = hostCtl | hci.OCFWriteInquiryMode
 	opWriteExtendedInquiry     = hostCtl | hci.OCFWriteExtendedInquiryResponse
+	opWriteSimplePairingMode   = hostCtl | hci.OCFWriteSimplePairingMode
 	opReadRSSI                 = statusParam | hci.OCFReadRSSI
 )
