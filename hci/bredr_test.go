@@ -294,3 +294,21 @@ func TestHostBufferSize(t *testing.T) {
 		t.Errorf("HostBufferSize = %v; want ErrCommandFailed", err)
 	}
 }
+
+func TestCommandReturnsStatusAndParameters(t *testing.T) {
+	opcode := OpCode(OGFStatusParam, OCFReadRSSI)
+
+	s, f := answering(opcode, 0x0b, 0x00, 0xf6)
+	var resp [3]byte
+	status, n, err := s.HCI.Command(opcode, []byte{0x0b, 0x00}, resp[:])
+	if err != nil || status != 0 || n != 3 || resp[2] != 0xf6 {
+		t.Errorf("Command = %d, %d, %v, %x", status, n, err, resp)
+	}
+	wantCommand(t, f, 0, opcode, 0x0b, 0x00)
+
+	f = &fakeTransport{replies: [][]byte{event(EventCmdStatus, 0x0c, 1, byte(opcode), byte(opcode>>8))}}
+	s = newTestStack(f)
+	if status, n, err := s.HCI.Command(opcode, nil, resp[:]); err != nil || status != 0x0c || n != 0 {
+		t.Errorf("Command = %d, %d, %v; want status 0x0c", status, n, err)
+	}
+}

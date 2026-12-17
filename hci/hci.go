@@ -969,6 +969,15 @@ func (h *HCI) setBufferSize(pktLen, maxPkt uint16) {
 	h.mu.Unlock()
 }
 
+// BREDRDataLength returns the largest ACL fragment that is sent to the
+// controller on a BR/EDR link.
+func (h *HCI) BREDRDataLength() uint16 {
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	return h.brACLLen
+}
+
 // ACLDataLength returns the largest ACL fragment that is sent to the
 // controller.
 func (h *HCI) ACLDataLength() uint16 {
@@ -1186,6 +1195,13 @@ func (h *HCI) sendCommand(opcode uint16, params, resp []byte) (status uint8, n i
 			return 0, 0, ErrTimeout
 		}
 	}
+}
+
+// Command sends a command and waits for it to complete. It copies the return
+// parameters after the status into resp, and returns the status and the number
+// of bytes copied. A command answered by Command Status returns no parameters.
+func (h *HCI) Command(opcode uint16, params, resp []byte) (status uint8, n int, err error) {
+	return h.sendCommand(opcode, params, resp)
 }
 
 // SendWithoutResponse sends a command and does not wait for it to complete.
