@@ -680,28 +680,31 @@ func (s *Session) endpoint(seid byte) *Endpoint {
 	return nil
 }
 
+// acp finds the end point a command names, or rejects the command.
+func (s *Session) acp(label, signal byte, p []byte) (*Endpoint, bool) {
+	if len(p) < 1 {
+		s.reply(label, msgReject, signal, []byte{errBadLength})
+		return nil, false
+	}
+	e := s.endpoint(p[0] >> 2)
+	if e == nil {
+		s.reply(label, msgReject, signal, []byte{errBadACPSEID})
+		return nil, false
+	}
+	return e, true
+}
+
+func (s *Session) streamOf(e *Endpoint) *Stream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stream != nil && s.stream.local == e {
+		return s.stream
+	}
+	return nil
+}
+
 // command handles a command from the other side.
 func (s *Session) command(label, signal byte, p []byte) {
-	acp := func() (*Endpoint, bool) {
-		if len(p) < 1 {
-			s.reply(label, msgReject, signal, []byte{errBadLength})
-			return nil, false
-		}
-		e := s.endpoint(p[0] >> 2)
-		if e == nil {
-			s.reply(label, msgReject, signal, []byte{errBadACPSEID})
-			return nil, false
-		}
-		return e, true
-	}
-	streamOf := func(e *Endpoint) *Stream {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.stream != nil && s.stream.local == e {
-			return s.stream
-		}
-		return nil
-	}
 	switch signal {
 	case sigDiscover:
 		var r []byte
@@ -728,7 +731,7 @@ func (s *Session) command(label, signal byte, p []byte) {
 			s.reply(label, msgReject, signal, nil) // as some old speakers do
 			return
 		}
-		if e, ok := acp(); ok {
+		if e, ok := s.acp(label, signal, p); ok {
 			s.reply(label, msgAccept, signal, e.Caps.bytes(signal == sigGetAllCaps))
 		}
 	case sigSetConfig:
@@ -779,16 +782,16 @@ func (s *Session) command(label, signal byte, p []byte) {
 			go st.reportDelay()
 		}
 	case sigGetConfig:
-		if e, ok := acp(); ok {
-			if st := streamOf(e); st != nil {
+		if e, ok := s.acp(label, signal, p); ok {
+			if st := s.streamOf(e); st != nil {
 				s.reply(label, msgAccept, signal, st.caps().bytes(true))
 			} else {
 				s.reply(label, msgReject, signal, []byte{errBadState})
 			}
 		}
 	case sigOpen:
-		if e, ok := acp(); ok {
-			st := streamOf(e)
+		if e, ok := s.acp(label, signal, p); ok {
+			st := s.streamOf(e)
 			if st == nil || !st.setState(stateConfigured, stateOpening) {
 				s.reply(label, msgReject, signal, []byte{errBadState})
 				return
@@ -796,8 +799,8 @@ func (s *Session) command(label, signal byte, p []byte) {
 			s.reply(label, msgAccept, signal, nil)
 		}
 	case sigStart, sigSuspend:
-		if e, ok := acp(); ok {
-			st := streamOf(e)
+		if e, ok := s.acp(label, signal, p); ok {
+			st := s.streamOf(e)
 			from, to := stateOpen, stateStreaming
 			if signal == sigSuspend {
 				from, to = stateStreaming, stateOpen
@@ -817,8 +820,8 @@ func (s *Session) command(label, signal byte, p []byte) {
 			}
 		}
 	case sigClose, sigAbort:
-		if e, ok := acp(); ok {
-			st := streamOf(e)
+		if e, ok := s.acp(label, signal, p); ok {
+			st := s.streamOf(e)
 			if st == nil {
 				if signal == sigAbort {
 					s.reply(label, msgAccept, signal, nil)
@@ -831,12 +834,12 @@ func (s *Session) command(label, signal byte, p []byte) {
 			st.teardown()
 		}
 	case sigDelayReport:
-		if e, ok := acp(); ok {
+		if e, ok := s.acp(label, signal, p); ok {
 			if len(p) < 3 {
 				s.reply(label, msgReject, signal, []byte{errBadLength})
 				return
 			}
-			if st := streamOf(e); st != nil {
+			if st := s.streamOf(e); st != nil {
 				st.mu.Lock()
 				st.delay = time.Duration(uint16(p[1])<<8|uint16(p[2])) * 100 * time.Microsecond
 				st.haveDelay = true

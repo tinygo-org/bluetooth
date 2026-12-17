@@ -70,8 +70,12 @@ type Host struct {
 
 	keysMu sync.Mutex // the key store need not be safe for concurrent use
 
+	cmdMu sync.Mutex
+	resp  [255]byte
+
 	mu      sync.Mutex
 	waiters []*waiter
+	spare   []*waiter // waiters for one event, for use again
 	conns   map[uint16]*Conn
 	classes map[classic.Addr]uint32 // devices asking to connect, for their Conn
 	pinTry  map[classic.Addr]int    // the PIN each device gets next
@@ -166,15 +170,20 @@ func (h *Host) Addr() classic.Addr { return h.addr }
 // Command sends a command and waits until the controller takes it. It returns
 // the return parameters after the status.
 func (h *Host) Command(op uint16, params []byte) ([]byte, error) {
-	var resp [255]byte
-	status, n, err := h.hci.Command(op, params, resp[:])
+	h.cmdMu.Lock()
+	defer h.cmdMu.Unlock()
+	status, n, err := h.hci.Command(op, params, h.resp[:])
 	if err != nil {
 		return nil, err
 	}
-	if status != 0 {
-		return resp[:n], Status(status)
+	var ret []byte
+	if n > 0 {
+		ret = append(ret, h.resp[:n]...)
 	}
-	return resp[:n], nil
+	if status != 0 {
+		return ret, Status(status)
+	}
+	return ret, nil
 }
 
 // reply sends a command from the poll loop, which must not wait for it.
@@ -434,7 +443,7 @@ func le16(b []byte) uint16 { return binary.LittleEndian.Uint16(b) }
 
 func putLE16(b []byte, v uint16) { binary.LittleEndian.PutUint16(b, v) }
 
-func handleParams(handle uint16) []byte { return []byte{byte(handle), byte(handle >> 8)} }
+func handleParams(handle uint16) [2]byte { return [2]byte{byte(handle), byte(handle >> 8)} }
 
 func addrOf(p []byte) classic.Addr {
 	var a classic.Addr
