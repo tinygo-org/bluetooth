@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tinygo.org/x/bluetooth/classic/hcihost"
+	"tinygo.org/x/bluetooth/classic/internal/wait"
 )
 
 // Well-known PSMs.
@@ -463,6 +464,9 @@ type Channel struct {
 	in      chan []byte
 	Dropped int // packets lost because nothing read them
 
+	rdMu  sync.Mutex
+	timer wait.Timer
+
 	txMu sync.Mutex
 	tx   []byte
 }
@@ -548,12 +552,15 @@ func (ch *Channel) deliver(p []byte) {
 
 // Read waits up to d (0: forever) for the next packet.
 func (ch *Channel) Read(d time.Duration) ([]byte, error) {
-	var tc <-chan time.Time
-	if d > 0 {
-		t := time.NewTimer(d)
-		defer t.Stop()
-		tc = t.C
+	select {
+	case p := <-ch.in:
+		return p, nil
+	default:
 	}
+	ch.rdMu.Lock()
+	defer ch.rdMu.Unlock()
+	tc := ch.timer.Start(d)
+	defer ch.timer.Stop()
 	select {
 	case p := <-ch.in:
 		return p, nil
