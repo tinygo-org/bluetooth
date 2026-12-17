@@ -100,26 +100,23 @@ func collided(err error) bool {
 func (c *Conn) secure() error {
 	h := c.h
 	hp := handleParams(c.Handle)
-	w := h.watch(1, func(code byte, p []byte) bool {
-		return code == hci.EventAuthComplete && len(p) >= 3 && le16(p[1:])&0x0FFF == c.Handle
-	})
-	if _, err := h.Command(opAuthenticationRequest, hp); err != nil {
+	w := h.watch(1, matchHandle(hci.EventAuthComplete, 3, c.Handle))
+	if _, err := h.Command(opAuthenticationRequest, hp[:]); err != nil {
 		h.unwatch(w)
 		return err
 	}
 	e, err := c.wait(w, 30*time.Second)
+	if err == nil && e[1] != 0 {
+		err = Status(e[1])
+	}
 	h.unwatch(w)
 	if err != nil {
 		return err
 	}
-	if e[1] != 0 {
-		return Status(e[1])
-	}
-	w = h.watch(1, func(code byte, p []byte) bool {
-		return code == hci.EventEncryptionChange && len(p) >= 4 && le16(p[1:])&0x0FFF == c.Handle
-	})
+	w = h.watch(1, matchHandle(hci.EventEncryptionChange, 4, c.Handle))
 	defer h.unwatch(w)
-	if _, err := h.Command(opSetConnectionEncrypt, append(hp, 1)); err != nil {
+	enc := [3]byte{hp[0], hp[1], 1}
+	if _, err := h.Command(opSetConnectionEncrypt, enc[:]); err != nil {
 		return err
 	}
 	e, err = c.wait(w, 10*time.Second)
