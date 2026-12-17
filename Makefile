@@ -154,6 +154,7 @@ smoketest-linux:
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/beacon-lowpower
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/connparams
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/heartrate
+	GOOS=linux go build -o /tmp/go-build-discard ./examples/classic-discover
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/heartrate-monitor
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/nusserver
 	GOOS=linux go build -o /tmp/go-build-discard ./examples/scanner
