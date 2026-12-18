@@ -4,6 +4,8 @@ package wait
 type Call struct {
 	C chan []byte
 	T Timer
+	// B holds the answer. The reader copies it here, since its own buffer is reused.
+	B []byte
 }
 
 // Calls holds the requests in flight by their 4 bit transaction label, and

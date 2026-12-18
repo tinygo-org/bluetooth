@@ -577,7 +577,8 @@ func (s *Session) run() {
 		c := s.calls.Take(label)
 		s.mu.Unlock()
 		if c != nil {
-			c.C <- p
+			c.B = append(c.B[:0], p...)
+			c.C <- c.B
 		}
 	}
 }
@@ -610,8 +611,32 @@ func (s *Session) reply(label, typ, signal byte, params []byte) {
 	_ = s.send(b)
 }
 
-// request sends a command and returns its answer's parameters.
-func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
+// answer appends the parameters of an accept to dst, or returns the refusal.
+func answer(dst []byte, signal byte, p []byte) ([]byte, error) {
+	if len(p) < 2 || p[1]&0x3F != signal {
+		debugf("answer to signal", signal, p)
+		return nil, errBadMsg
+	}
+	switch p[0] & 3 {
+	case msgAccept:
+		return append(dst, p[2:]...), nil
+	case msgGeneralReject:
+		return nil, Error(0x19) // not supported command
+	}
+	r := p[2:]
+	// Set Configuration's reject names the category first, Start/Suspend's the end point.
+	if (signal == sigSetConfig || signal == sigReconfigure || signal == sigStart || signal == sigSuspend) && len(r) >= 2 {
+		return nil, Error(r[1])
+	}
+	if len(r) >= 1 {
+		return nil, Error(r[0])
+	}
+	debugf("refusal of signal", signal, p)
+	return nil, errBadMsg
+}
+
+// request sends a command and appends its answer's parameters to dst.
+func (s *Session) request(dst []byte, signal byte, params ...byte) ([]byte, error) {
 	s.mu.Lock()
 	label := s.label
 	s.label = (s.label + 1) & 0x0F
@@ -630,30 +655,12 @@ func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
 	select {
 	case p := <-c.C:
 		c.T.Stop()
+		dst, err = answer(dst, signal, p)
+		// p is the call's buffer: done with it before another request takes the call.
 		s.mu.Lock()
 		s.calls.Put(c)
 		s.mu.Unlock()
-		if len(p) < 2 || p[1]&0x3F != signal {
-			debugf("answer to signal", signal, p)
-			return nil, errBadMsg
-		}
-		switch p[0] & 3 {
-		case msgAccept:
-			return p[2:], nil
-		case msgGeneralReject:
-			return nil, Error(0x19) // not supported command
-		default:
-			r := p[2:]
-			// Set Configuration's reject names the category first, Start/Suspend's the end point.
-			if (signal == sigSetConfig || signal == sigReconfigure || signal == sigStart || signal == sigSuspend) && len(r) >= 2 {
-				return nil, Error(r[1])
-			}
-			if len(r) >= 1 {
-				return nil, Error(r[0])
-			}
-			debugf("refusal of signal", signal, p)
-			return nil, errBadMsg
-		}
+		return dst, err
 	case <-c.T.Start(5 * time.Second):
 		c.T.Stop()
 		s.drop(label, c)
@@ -859,7 +866,7 @@ func (s *Session) command(label, signal byte, p []byte) {
 
 // Discover lists the other side's end points.
 func (s *Session) Discover() ([]Remote, error) {
-	p, err := s.request(sigDiscover)
+	p, err := s.request(nil, sigDiscover)
 	if err != nil {
 		return nil, err
 	}
@@ -872,10 +879,10 @@ func (s *Session) Discover() ([]Remote, error) {
 
 // Capabilities asks what seid can do; ok is false without SBC or AAC.
 func (s *Session) Capabilities(seid byte) (Caps, bool, error) {
-	p, err := s.request(sigGetAllCaps, seid<<2)
+	p, err := s.request(nil, sigGetAllCaps, seid<<2)
 	if err != nil && err != ErrClosed && err != errTimeout {
 		// Pre-1.3 devices reject this, some without a reason: ask the old way.
-		p, err = s.request(sigGetCaps, seid<<2)
+		p, err = s.request(nil, sigGetCaps, seid<<2)
 	}
 	if err != nil {
 		return Caps{}, false, err
@@ -920,12 +927,12 @@ func (s *Session) configure(local *Endpoint, seid byte, c Caps, remoteDelay bool
 	s.mu.Unlock()
 	caps := []byte{seid << 2, local.SEID << 2}
 	caps = append(caps, c.bytes(true)...)
-	if _, err := s.request(sigSetConfig, caps...); err != nil {
+	if _, err := s.request(nil, sigSetConfig, caps...); err != nil {
 		st.forget()
 		return nil, err
 	}
 	st.setState(stateConfigured, stateOpening)
-	if _, err := s.request(sigOpen, seid<<2); err != nil {
+	if _, err := s.request(nil, sigOpen, seid<<2); err != nil {
 		st.teardown()
 		return nil, err
 	}
