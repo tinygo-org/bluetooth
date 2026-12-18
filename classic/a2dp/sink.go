@@ -39,7 +39,8 @@ type Sink struct {
 	RC   *avrcp.Agent
 
 	// OnStream is called in its own goroutine for each stream a source
-	// starts; it reads until the stream stops. OnStop is told when it stops.
+	// starts; it reads until the stream stops. OnStop is told when it stops,
+	// on a goroutine shared with other short callbacks: it must return soon.
 	OnStream func(st *avdtp.Stream)
 	OnStop   func(st *avdtp.Stream)
 	// OnVolume is told the volume a source sets (0-127).

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"tinygo.org/x/bluetooth/classic/internal/later"
 	"tinygo.org/x/bluetooth/classic/l2cap"
 )
 
@@ -147,7 +148,7 @@ func (st *Stream) started() {
 
 func (st *Stream) stopped() {
 	if f := st.local.OnStop; f != nil {
-		go f(st)
+		later.Run(func() { f(st) })
 	}
 }
 
@@ -173,20 +174,20 @@ func (st *Stream) closeDone() {
 	default:
 		close(st.done)
 		for _, f := range st.onDone {
-			go f()
+			later.Run(f)
 		}
 		st.onDone = nil
 	}
 }
 
-// OnDone calls f in a goroutine once the stream has ended (or now).
-// Saves a waiting goroutine's stack.
+// OnDone calls f on a shared goroutine once the stream has ended (or now).
+// Saves a waiting goroutine's stack. f must return soon.
 func (st *Stream) OnDone(f func()) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	select {
 	case <-st.done:
-		go f()
+		later.Run(f)
 	default:
 		st.onDone = append(st.onDone, f)
 	}
@@ -205,7 +206,7 @@ func (st *Stream) teardown() {
 	}
 	st.forget()
 	if media != nil {
-		go media.Close()
+		later.Run(func() { media.Close() })
 	}
 	if was == stateStreaming {
 		st.stopped()

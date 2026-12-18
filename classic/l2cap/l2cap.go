@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tinygo.org/x/bluetooth/classic/hcihost"
+	"tinygo.org/x/bluetooth/classic/internal/later"
 	"tinygo.org/x/bluetooth/classic/internal/wait"
 )
 
@@ -519,7 +520,7 @@ func (ch *Channel) shut(err error) {
 		ch.err = err
 		close(ch.closed)
 		for _, f := range ch.onClose {
-			go f()
+			later.Run(f)
 		}
 		ch.onClose = nil
 	}
@@ -528,14 +529,14 @@ func (ch *Channel) shut(err error) {
 // Closed is closed once the channel closes.
 func (ch *Channel) Closed() <-chan struct{} { return ch.closed }
 
-// OnClose calls f in a goroutine once the channel closes (or now).
-// Saves a waiting goroutine's stack, kilobytes on a microcontroller.
+// OnClose calls f on a shared goroutine once the channel closes (or now).
+// Saves a waiting goroutine's stack, kilobytes on a microcontroller. f must return soon.
 func (ch *Channel) OnClose(f func()) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	select {
 	case <-ch.closed:
-		go f()
+		later.Run(f)
 	default:
 		ch.onClose = append(ch.onClose, f)
 	}
