@@ -57,22 +57,15 @@ type Mux struct {
 	OnLink func(*Link)
 
 	// RxSlots, when set before the first link, reuses that many receive buffers
-	// per link, sparing a microcontroller's GC. A queued packet is then valid only
-	// until RxSlots more arrive: keep Queue < RxSlots/2 and use each packet before the next Read.
+	// per link, sparing a microcontroller's GC. A packet from Read is then valid
+	// until the next Read on its channel, or until the channel closes.
 	RxSlots int
 
 	h      *hcihost.Host
 	mu     sync.Mutex
 	links  map[*hcihost.Conn]*Link
 	listen map[uint16]func(*Channel)
-	spare  []rxRing // receive buffers of closed links
-}
-
-// rxRing keeps its position, so a packet still queued from a closed link
-// stays valid until RxSlots more arrive on the next link.
-type rxRing struct {
-	slots [][]byte
-	slot  int
+	spare  []*rxRing // receive buffers of closed links
 }
 
 // New puts L2CAP on the host; call it before the host's Init.
@@ -102,13 +95,11 @@ func (m *Mux) connected(c *hcihost.Conn) {
 		c:     c,
 		chans: map[uint16]*Channel{},
 		next:  cidFirst,
-		rx:    make(chan []byte, 64),
+		rx:    make(chan pkt, 64),
 	}
 	if m.RxSlots > 0 {
-		l.rx = make(chan []byte, m.RxSlots/2)
-		if reuseSlots {
-			l.rxRing = m.takeRing()
-		}
+		l.rx = make(chan pkt, m.RxSlots/2)
+		l.ring = m.takeRing()
 	}
 	m.mu.Lock()
 	m.links[c] = l
@@ -120,21 +111,18 @@ func (m *Mux) connected(c *hcihost.Conn) {
 	}
 }
 
-func (m *Mux) takeRing() rxRing {
+func (m *Mux) takeRing() *rxRing {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for n := len(m.spare); n > 0; n-- {
 		r := m.spare[n-1]
 		m.spare = m.spare[:n-1]
-		if len(r.slots) == m.RxSlots && cap(r.slots[0]) == 4+m.MTU {
+		if len(r.bufs) == m.RxSlots && cap(r.bufs[0]) == 4+m.MTU {
+			r.reset()
 			return r
 		}
 	}
-	r := rxRing{slots: make([][]byte, m.RxSlots)}
-	for i := range r.slots {
-		r.slots[i] = make([]byte, 0, 4+m.MTU)
-	}
-	return r
+	return newRing(m.RxSlots, 4+m.MTU)
 }
 
 // Link carries channels over one ACL link.
@@ -147,11 +135,10 @@ type Link struct {
 	next  uint16
 	ident byte
 
-	rx      chan []byte
+	rx      chan pkt
 	Dropped int // packets lost because the link's queue was full
 
-	// rxRing holds the receive buffers used in turn (Mux.RxSlots; nil: allocate).
-	rxRing
+	ring *rxRing // nil: each packet gets its own buffer
 
 	sigMu  sync.Mutex
 	sigBuf [64]byte
@@ -163,21 +150,15 @@ func (l *Link) Conn() *hcihost.Conn { return l.c }
 // data takes a packet from the host's reader. It must not block: the
 // reader also delivers the flow control senders wait for.
 func (l *Link) data(pdu []byte) {
-	if l.slots != nil && len(l.rx) == cap(l.rx) {
-		// Full: drop before taking a slot, which may still hold a queued packet.
+	if len(l.rx) == cap(l.rx) {
 		l.Dropped++
 		return
 	}
-	var p []byte
-	if l.slots == nil || len(pdu) > cap(l.slots[l.slot]) {
-		p = append([]byte(nil), pdu...) // bigger than our MTU: rare
-	} else {
-		p = append(l.slots[l.slot][:0], pdu...)
-		l.slot = (l.slot + 1) % len(l.slots)
-	}
+	p := l.ring.take(pdu)
 	select {
 	case l.rx <- p:
 	default:
+		p.put()
 		l.Dropped++
 	}
 }
@@ -188,11 +169,11 @@ func (l *Link) run() {
 		case p := <-l.rx:
 			l.packet(p)
 		case <-l.c.Closed():
-			// The host delivers no more data after the close, so the ring is free.
+			// The host delivers no more data after the close. The next link resets the ring.
 			l.m.mu.Lock()
 			delete(l.m.links, l.c)
-			if l.slots != nil {
-				l.m.spare = append(l.m.spare, l.rxRing)
+			if l.ring != nil {
+				l.m.spare = append(l.m.spare, l.ring)
 			}
 			l.m.mu.Unlock()
 			l.mu.Lock()
@@ -207,12 +188,15 @@ func (l *Link) run() {
 	}
 }
 
-func (l *Link) packet(p []byte) {
+func (l *Link) packet(pk pkt) {
+	p := pk.b
 	if len(p) < 4 {
+		pk.put()
 		return
 	}
 	n, cid := int(le16(p)), le16(p[2:])
 	if n > len(p)-4 {
+		pk.put()
 		return
 	}
 	p = p[4 : 4+n]
@@ -220,19 +204,23 @@ func (l *Link) packet(p []byte) {
 		for len(p) >= 4 {
 			k := int(le16(p[2:]))
 			if k > len(p)-4 {
-				return
+				break
 			}
 			l.signal(p[0], p[1], p[4:4+k])
 			p = p[4+k:]
 		}
+		pk.put()
 		return
 	}
 	l.mu.Lock()
 	ch := l.chans[cid]
 	l.mu.Unlock()
-	if ch != nil {
-		ch.deliver(p)
+	if ch == nil {
+		pk.put()
+		return
 	}
+	pk.b = p
+	ch.deliver(pk)
 }
 
 func (l *Link) send(code, ident byte, parts ...[]byte) error {
@@ -278,7 +266,7 @@ func (l *Link) newChannel(psm uint16) *Channel {
 		RemoteMTU: defaultMTU,
 		opened:    make(chan struct{}),
 		closed:    make(chan struct{}),
-		in:        make(chan []byte, l.m.Queue),
+		in:        make(chan pkt, l.m.Queue),
 	}
 	l.next++
 	l.chans[ch.local] = ch
@@ -493,7 +481,8 @@ type Channel struct {
 	err           error
 	onClose       []func()
 
-	in      chan []byte
+	in      chan pkt
+	held    pkt // the packet the last Read returned
 	Dropped int // packets lost because nothing read them
 
 	rdMu  sync.Mutex
@@ -550,6 +539,15 @@ func (ch *Channel) shut(err error) {
 	default:
 		ch.err = err
 		close(ch.closed)
+		ch.held.put()
+		ch.held = pkt{}
+		for len(ch.in) > 0 {
+			select {
+			case p := <-ch.in:
+				p.put()
+			default:
+			}
+		}
 		for _, f := range ch.onClose {
 			later.Run(f)
 		}
@@ -574,19 +572,32 @@ func (ch *Channel) OnClose(f func()) {
 }
 
 // deliver must not block: the link's signaling and close wait on it.
-func (ch *Channel) deliver(p []byte) {
+func (ch *Channel) deliver(p pkt) {
 	select {
 	case ch.in <- p:
 	default:
+		p.put()
 		ch.Dropped++
 	}
 }
 
-// Read waits up to d (0: forever) for the next packet.
+func (ch *Channel) hold(p pkt) []byte {
+	ch.mu.Lock()
+	ch.held = p
+	ch.mu.Unlock()
+	return p.b
+}
+
+// Read waits up to d (0: forever) for the next packet. With Mux.RxSlots the
+// packet is valid until the next Read, or until the channel closes.
 func (ch *Channel) Read(d time.Duration) ([]byte, error) {
+	ch.mu.Lock()
+	ch.held.put()
+	ch.held = pkt{}
+	ch.mu.Unlock()
 	select {
 	case p := <-ch.in:
-		return p, nil
+		return ch.hold(p), nil
 	default:
 	}
 	ch.rdMu.Lock()
@@ -595,14 +606,8 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	defer ch.timer.Stop()
 	select {
 	case p := <-ch.in:
-		return p, nil
+		return ch.hold(p), nil
 	case <-ch.closed:
-		// Packets from before the close are still read.
-		select {
-		case p := <-ch.in:
-			return p, nil
-		default:
-		}
 		return nil, ch.err
 	case <-tc:
 		return nil, errTimeout

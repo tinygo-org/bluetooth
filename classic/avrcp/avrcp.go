@@ -445,7 +445,8 @@ func (s *Session) response(label byte, frame []byte) {
 		return
 	}
 	if c != nil {
-		c.C <- frame
+		c.B = append(c.B[:0], frame...)
+		c.C <- c.B
 	}
 }
 
@@ -473,7 +474,8 @@ func (s *Session) drop(label byte, c *wait.Call) {
 }
 
 // request sends a command and waits for its answer; keep keeps the label for notifications.
-func (s *Session) request(keep bool, ctype, op byte, pdu int, operands ...byte) (byte, []byte, error) {
+// request sends a command. When dst is not nil, the answer frame is appended to it.
+func (s *Session) request(dst []byte, keep bool, ctype, op byte, pdu int, operands ...byte) (byte, []byte, error) {
 	s.mu.Lock()
 	label := s.label
 	for i := 0; i < 16 && (s.calls.At(label) != nil || s.watchLabel == int(label)); i++ {
@@ -493,16 +495,21 @@ func (s *Session) request(keep bool, ctype, op byte, pdu int, operands ...byte) 
 	select {
 	case f := <-c.C:
 		c.T.Stop()
+		rs := f[0] & 0x0F
+		if dst != nil {
+			dst = append(dst, f...)
+		}
+		// f is the call's buffer: done with it before another request takes the call.
 		s.mu.Lock()
 		s.calls.Put(c)
 		s.mu.Unlock()
-		switch f[0] & 0x0F {
+		switch rs {
 		case rsNotImpl:
-			return label, f, ErrNotImplemented
+			return label, dst, ErrNotImplemented
 		case rsRejected:
-			return label, f, ErrRejected
+			return label, dst, ErrRejected
 		}
-		return label, f, nil
+		return label, dst, nil
 	case <-c.T.Start(3 * time.Second):
 		c.T.Stop()
 		s.drop(label, c)
@@ -516,7 +523,7 @@ func (s *Session) request(keep bool, ctype, op byte, pdu int, operands ...byte) 
 // Press presses and releases a button on the other device.
 func (s *Session) Press(b Button) error {
 	for _, state := range []byte{0x00, 0x80} {
-		if _, _, err := s.request(false, ctControl, opPassThrough, noPDU, state|byte(b), 0); err != nil {
+		if _, _, err := s.request(nil, false, ctControl, opPassThrough, noPDU, state|byte(b), 0); err != nil {
 			return err
 		}
 	}
@@ -525,7 +532,7 @@ func (s *Session) Press(b Button) error {
 
 // Events lists the events the other device supports.
 func (s *Session) Events() ([]byte, error) {
-	_, f, err := s.request(false, ctStatus, opVendor, pduGetCapabilities, 0x03)
+	_, f, err := s.request(make([]byte, 0, 32), false, ctStatus, opVendor, pduGetCapabilities, 0x03)
 	if err != nil {
 		return nil, err
 	}
@@ -555,7 +562,8 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 	if v > MaxVolume {
 		v = MaxVolume
 	}
-	_, f, err := s.request(false, ctControl, opVendor, pduSetAbsVolume, v)
+	var b [32]byte
+	_, f, err := s.request(b[:0], false, ctControl, opVendor, pduSetAbsVolume, v)
 	if err != nil {
 		return 0, err
 	}
@@ -568,7 +576,8 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 
 // WatchVolume registers for volume changes (see Agent.OnVolume) and returns the volume now.
 func (s *Session) WatchVolume() (byte, error) {
-	_, f, err := s.request(true, ctNotify, opVendor, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0)
+	var b [32]byte
+	_, f, err := s.request(b[:0], true, ctNotify, opVendor, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0)
 	if err != nil {
 		s.mu.Lock()
 		s.watchLabel = -1

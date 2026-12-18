@@ -235,7 +235,7 @@ func (st *Stream) Start() error {
 		}
 		return ErrClosed
 	}
-	if _, err := st.s.request(sigStart, st.remote<<2); err != nil {
+	if _, err := st.s.request(nil, sigStart, st.remote<<2); err != nil {
 		if st.isState(stateStreaming) {
 			return nil // the other side started it meanwhile
 		}
@@ -252,7 +252,7 @@ func (st *Stream) Suspend() error {
 	if !st.isState(stateStreaming) {
 		return nil
 	}
-	if _, err := st.s.request(sigSuspend, st.remote<<2); err != nil {
+	if _, err := st.s.request(nil, sigSuspend, st.remote<<2); err != nil {
 		if st.isState(stateOpen) {
 			return nil // the other side suspended it meanwhile
 		}
@@ -269,7 +269,7 @@ func (st *Stream) Close() error {
 	if st.isState(stateClosed) {
 		return nil
 	}
-	_, err := st.s.request(sigClose, st.remote<<2)
+	_, err := st.s.request(nil, sigClose, st.remote<<2)
 	st.teardown()
 	return err
 }
@@ -280,7 +280,7 @@ func (st *Stream) Streaming() bool { return st.isState(stateStreaming) }
 // reportDelay sends our delay report (sink).
 func (st *Stream) reportDelay() {
 	d := uint16(st.SinkDelay / (100 * time.Microsecond))
-	_, _ = st.s.request(sigDelayReport, st.remote<<2, byte(d>>8), byte(d))
+	_, _ = st.s.request(nil, sigDelayReport, st.remote<<2, byte(d>>8), byte(d))
 }
 
 var (
