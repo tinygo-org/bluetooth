@@ -113,14 +113,14 @@ func (c *Characteristic) Write(p []byte) (n int, err error) {
 		hdl.callback(Connection(c.handle), 0, p)
 	}
 
-	copy(c.value, p)
+	c.value = append(c.value[:0], p...)
 
 	if c.cccd&0x01 != 0 {
 		// send notification
 		c.adapter.att.SendNotification(c.handle, c.value)
 	}
 
-	return len(c.value), nil
+	return len(p), nil
 }
 
 func (c *Characteristic) readCCCD() (uint16, error) {
