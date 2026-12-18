@@ -55,8 +55,8 @@ func NewSinkFor(h *hcihost.Host, sources int) *Sink {
 	m := l2cap.New(h)
 	m.MTU = 895 // 2-DH5's payload, less the headers: one radio packet each
 	// Reuse the receive buffers, so the media stream does not allocate.
-	m.Queue = 4
-	m.RxSlots = 12
+	m.Queue = sinkQueue
+	m.RxSlots = sinkRxSlots
 	h.Class = classic.ClassLoudspeaker
 	h.Services = []uint16{0x110B, 0x110E} // Audio Sink, A/V Remote Control
 	if len(h.PINs) == 0 {
