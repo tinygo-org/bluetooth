@@ -47,14 +47,7 @@ type Stream struct {
 	tx   []byte
 	seq  uint16
 
-	// AAC frame being reassembled (sink only).
-	rx     []byte
-	rxN    int
-	rxSeq  uint16
-	rxTS   uint32
-	rxLast uint16 // the last packet's sequence number
-	rxAny  bool   // a packet came
-	rxSkip bool   // one went missing: wait for the end of a frame
+	aac aacRx // sink only
 
 	// SinkDelay is the delay our sink reports.
 	SinkDelay time.Duration
@@ -307,6 +300,9 @@ func (st *Stream) Send(frames []byte, n int, ts uint32) error {
 	if !streaming || media == nil {
 		return errNotStreaming
 	}
+	if media.RemoteMTU < mediaHeader+len(frames) {
+		return l2cap.ErrTooBig
+	}
 	st.txMu.Lock()
 	defer st.txMu.Unlock()
 	if cap(st.tx) < mediaHeader+len(frames) {
@@ -395,6 +391,9 @@ func (st *Stream) Read(d time.Duration) (Media, error) {
 	if media == nil {
 		return Media{}, ErrClosed
 	}
+	if m, ok := st.aac.waiting(); ok {
+		return m, nil
+	}
 	for {
 		p, err := media.Read(d)
 		if err != nil {
@@ -420,28 +419,80 @@ func (st *Stream) Read(d time.Duration) (Media, error) {
 		if st.Codec != CodecAAC {
 			return Media{Seq: seq, TS: ts, N: int(p[hl] & 0x0F), Frames: p[hl+1:], Packets: 1}, nil
 		}
-		if st.rxAny && seq != st.rxLast+1 {
-			// Lost packet: drop up to the end of a frame.
-			st.rxN, st.rxSkip = 0, true
+		if m, ok := st.aac.add(seq, ts, p[1]&0x80 != 0, p[hl:]); ok {
+			return m, nil
 		}
-		st.rxLast, st.rxAny = seq, true
-		if st.rxSkip {
-			st.rxSkip = p[1]&0x80 == 0
-			continue
-		}
-		if st.rxN > 0 && ts != st.rxTS {
-			st.rxN = 0 // a new frame, though the last never ended
-		}
-		if st.rxN == 0 {
-			st.rx, st.rxSeq, st.rxTS = st.rx[:0], seq, ts
-		}
-		st.rx = append(st.rx, p[hl:]...)
-		st.rxN++
-		if p[1]&0x80 == 0 {
-			continue // more to come
-		}
-		m := Media{Seq: st.rxSeq, TS: st.rxTS, N: 1, Frames: st.rx, Packets: st.rxN}
-		st.rxN = 0
-		return m, nil
 	}
+}
+
+// maxAACFrame is above the 6144 bits per channel an AAC frame takes (ISO/IEC 14496-3).
+const maxAACFrame = 4096
+
+// aacRx puts AAC frames back together (RFC 3016, section 5.1). Some senders
+// never set the marker, so a new timestamp also ends a frame.
+type aacRx struct {
+	buf, spare []byte
+	n          int // packets in buf
+	seq        uint16
+	ts         uint32
+	last       uint16 // the last packet's sequence number
+	any        bool   // a packet came
+	skip       bool   // drop packets of the frame at skipTS
+	skipTS     uint32
+	ready      bool // buf holds a whole frame not yet returned
+}
+
+// waiting returns a frame that ended in the same packet as the one before it.
+func (r *aacRx) waiting() (Media, bool) {
+	if !r.ready {
+		return Media{}, false
+	}
+	r.ready = false
+	return r.frame(), true
+}
+
+func (r *aacRx) frame() Media {
+	m := Media{Seq: r.seq, TS: r.ts, N: 1, Frames: r.buf, Packets: r.n}
+	r.n = 0
+	return m
+}
+
+// add takes one packet and returns a frame when one ends.
+func (r *aacRx) add(seq uint16, ts uint32, mark bool, p []byte) (Media, bool) {
+	if r.any && seq != r.last+1 {
+		// Lost packet: drop the frame it was in.
+		r.n, r.skip, r.skipTS = 0, true, ts
+	}
+	r.last, r.any = seq, true
+	if r.skip {
+		if ts == r.skipTS {
+			r.skip = !mark
+			return Media{}, false
+		}
+		r.skip = false
+	}
+	var m Media
+	done := false
+	if r.n > 0 && ts != r.ts {
+		// The last frame ended without a marker. Its bytes stay valid until the next Read.
+		m, done = r.frame(), true
+		r.buf, r.spare = r.spare, r.buf
+	}
+	if r.n == 0 {
+		r.buf, r.seq, r.ts = r.buf[:0], seq, ts
+	}
+	if len(r.buf)+len(p) > maxAACFrame {
+		r.n, r.skip, r.skipTS = 0, !mark, ts
+		return m, done
+	}
+	r.buf = append(r.buf, p...)
+	r.n++
+	if !mark {
+		return m, done
+	}
+	if done {
+		r.ready = true
+		return m, true
+	}
+	return r.frame(), true
 }
