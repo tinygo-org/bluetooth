@@ -19,7 +19,7 @@ const (
 
 const (
 	cidSignal = 0x0001
-	cidFirst  = 0x0040
+	cidFirst  = 0x0040 // first dynamic CID; they go to 0xFFFF
 	// defaultMTU applies when the other side gives none.
 	defaultMTU = 672
 	// minMTU is the smallest BR/EDR MTU (Core v5.4, Vol 3, Part A, 5.1).
@@ -235,7 +235,13 @@ func (l *Link) newIdent() byte {
 func (l *Link) newChannel(psm uint16) *Channel {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for l.chans[l.next] != nil {
+	for {
+		if l.next < cidFirst {
+			l.next = cidFirst // after a wrap (Core v5.4, Vol 3, Part A, 2.1)
+		}
+		if l.chans[l.next] == nil {
+			break
+		}
 		l.next++
 	}
 	ch := &Channel{
