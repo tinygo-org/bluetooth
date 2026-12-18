@@ -27,8 +27,11 @@ var (
 var flashOpMu sync.Mutex
 
 // The SoftDevice reads the source until the write completes, so it must stay
-// in RAM. flashOpMu protects it.
-var flashWriteBuf [64]uint32
+// in RAM. flashOpMu protects it. sd_flash_write needs a word aligned p_src
+// (nrf_soc.h).
+//
+//go:align 4
+var flashWriteBuf [256]byte
 
 var softdeviceEnabled C.uint8_t
 
@@ -82,7 +85,7 @@ func (FlashBlockDevice) WriteAt(p []byte, off int64) (int, error) {
 	flashOpMu.Lock()
 	defer flashOpMu.Unlock()
 
-	buf := unsafe.Slice((*byte)(unsafe.Pointer(&flashWriteBuf[0])), len(flashWriteBuf)*4)
+	buf := flashWriteBuf[:]
 	written := 0
 	for written < len(p) {
 		// One write must not cross a page boundary.
