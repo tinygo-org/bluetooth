@@ -4,7 +4,7 @@ import "testing"
 
 // A packet arriving on a full queue is dropped before it takes a slot.
 func TestFullQueueDropsBeforeCopying(t *testing.T) {
-	l := &Link{rx: make(chan []byte, 2), slots: make([][]byte, 3)}
+	l := &Link{rx: make(chan []byte, 2), rxRing: rxRing{slots: make([][]byte, 3)}}
 	for i := range l.slots {
 		l.slots[i] = make([]byte, 0, 8)
 	}

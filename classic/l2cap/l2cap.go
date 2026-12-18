@@ -65,6 +65,14 @@ type Mux struct {
 	mu     sync.Mutex
 	links  map[*hcihost.Conn]*Link
 	listen map[uint16]func(*Channel)
+	spare  []rxRing // receive buffers of closed links
+}
+
+// rxRing keeps its position, so a packet still queued from a closed link
+// stays valid until RxSlots more arrive on the next link.
+type rxRing struct {
+	slots [][]byte
+	slot  int
 }
 
 // New puts L2CAP on the host; call it before the host's Init.
@@ -99,10 +107,7 @@ func (m *Mux) connected(c *hcihost.Conn) {
 	if m.RxSlots > 0 {
 		l.rx = make(chan []byte, m.RxSlots/2)
 		if reuseSlots {
-			l.slots = make([][]byte, m.RxSlots)
-			for i := range l.slots {
-				l.slots[i] = make([]byte, 0, 4+m.MTU)
-			}
+			l.rxRing = m.takeRing()
 		}
 	}
 	m.mu.Lock()
@@ -113,6 +118,23 @@ func (m *Mux) connected(c *hcihost.Conn) {
 	if m.OnLink != nil {
 		m.OnLink(l)
 	}
+}
+
+func (m *Mux) takeRing() rxRing {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for n := len(m.spare); n > 0; n-- {
+		r := m.spare[n-1]
+		m.spare = m.spare[:n-1]
+		if len(r.slots) == m.RxSlots && cap(r.slots[0]) == 4+m.MTU {
+			return r
+		}
+	}
+	r := rxRing{slots: make([][]byte, m.RxSlots)}
+	for i := range r.slots {
+		r.slots[i] = make([]byte, 0, 4+m.MTU)
+	}
+	return r
 }
 
 // Link carries channels over one ACL link.
@@ -128,9 +150,8 @@ type Link struct {
 	rx      chan []byte
 	Dropped int // packets lost because the link's queue was full
 
-	// slots are the receive buffers used in turn (Mux.RxSlots; nil: allocate).
-	slots [][]byte
-	slot  int
+	// rxRing holds the receive buffers used in turn (Mux.RxSlots; nil: allocate).
+	rxRing
 
 	sigMu  sync.Mutex
 	sigBuf [64]byte
@@ -167,8 +188,12 @@ func (l *Link) run() {
 		case p := <-l.rx:
 			l.packet(p)
 		case <-l.c.Closed():
+			// The host delivers no more data after the close, so the ring is free.
 			l.m.mu.Lock()
 			delete(l.m.links, l.c)
+			if l.slots != nil {
+				l.m.spare = append(l.m.spare, l.rxRing)
+			}
 			l.m.mu.Unlock()
 			l.mu.Lock()
 			chans := l.chans
