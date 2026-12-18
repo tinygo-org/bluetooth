@@ -22,6 +22,8 @@ const (
 	cidFirst  = 0x0040
 	// defaultMTU applies when the other side gives none.
 	defaultMTU = 672
+	// minMTU is the smallest BR/EDR MTU (Core v5.4, Vol 3, Part A, 5.1).
+	minMTU = 48
 )
 
 // Signaling codes.
@@ -339,6 +341,10 @@ func (l *Link) signal(code, ident byte, p []byte) {
 			_ = l.send(sigConfigRsp, ident, u16(ch.remote), u16(0), u16(0x0003), unknown)
 			return
 		}
+		if mtu < minMTU {
+			_ = l.send(sigConfigRsp, ident, u16(ch.remote), u16(0), u16(0x0001), []byte{0x01, 2}, u16(minMTU)) // unacceptable parameters
+			return
+		}
 		ch.mu.Lock()
 		ch.RemoteMTU = mtu
 		ch.mu.Unlock()
@@ -454,7 +460,8 @@ type Channel struct {
 	err           error
 	onClose       []func()
 
-	in chan []byte
+	in      chan []byte
+	Dropped int // packets lost because nothing read them
 
 	txMu sync.Mutex
 	tx   []byte
@@ -530,10 +537,12 @@ func (ch *Channel) OnClose(f func()) {
 	}
 }
 
+// deliver must not block: the link's signaling and close wait on it.
 func (ch *Channel) deliver(p []byte) {
 	select {
 	case ch.in <- p:
-	case <-ch.closed:
+	default:
+		ch.Dropped++
 	}
 }
 
