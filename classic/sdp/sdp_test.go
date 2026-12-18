@@ -89,3 +89,25 @@ func TestEncoding(t *testing.T) {
 		t.Fatalf("%x", got)
 	}
 }
+
+func TestHugeLength(t *testing.T) {
+	if _, _, err := Parse([]byte{0x37, 0xFF, 0xFF, 0xFF, 0xFF}); err == nil {
+		t.Fatal("parsed a 4 GB element")
+	}
+	p := []byte{0x37, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x10, 0x00}
+	req := append([]byte{pduSearchAttrReq, 0, 1, 0, byte(len(p))}, p...)
+	if rsp := answer(nil, req, 672); rsp[0] != pduError {
+		t.Fatalf("answer %x", rsp)
+	}
+}
+
+func TestTinyMTU(t *testing.T) {
+	recs := []Record{A2DP(0x10001, true, "x")}
+	p := append(Seq(UUID16(UUIDAudioSink)), 0xFF, 0xFF)
+	p = append(p, Seq(Uint32(0x0000FFFF))...)
+	p = append(p, 0)
+	req := append([]byte{pduSearchAttrReq, 0, 1, 0, byte(len(p))}, p...)
+	if rsp := answer(recs, req, 8); rsp[0] != pduSearchAttrRsp {
+		t.Fatalf("answer %x", rsp)
+	}
+}
