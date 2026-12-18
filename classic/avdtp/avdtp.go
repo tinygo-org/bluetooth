@@ -418,7 +418,8 @@ type Endpoint struct {
 	Sink bool
 	Caps Caps
 
-	// OnStart and OnStop, when set, are called in their own goroutine.
+	// OnStart, when set, is called in its own goroutine. OnStop, when set, is
+	// called on a goroutine shared with other short callbacks: it must return soon.
 	OnStart func(*Stream)
 	OnStop  func(*Stream)
 
