@@ -107,6 +107,7 @@ type Agent struct {
 	// OnButton is told of buttons pressed and released on the other device, each in its own goroutine.
 	OnButton func(s *Session, b Button, pressed bool)
 	// OnSetVolume, when set, gives us a volume the other device may set (0-127).
+	// Calls come in order from one goroutine, and skip values that are already old.
 	OnSetVolume func(v byte)
 	// OnVolume is told when the other device's volume changes (after Session.WatchVolume).
 	OnVolume func(s *Session, v byte)
@@ -117,6 +118,10 @@ type Agent struct {
 	mu       sync.Mutex
 	sessions map[*l2cap.Link]*Session
 	volume   byte
+
+	setVol   byte // the latest volume for OnSetVolume
+	setting  bool // the OnSetVolume goroutine runs
+	setFresh bool // setVol has not gone to OnSetVolume
 }
 
 // New registers AVRCP on the mux. Call it before the host's Init.
@@ -356,12 +361,31 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 		}
 		v := params[0] & MaxVolume
 		s.a.mu.Lock()
-		s.a.volume = v
+		s.a.volume, s.a.setVol, s.a.setFresh = v, v, true
+		start := !s.a.setting
+		s.a.setting = true
 		s.a.mu.Unlock()
 		answer(rsAccepted, v)
-		go s.a.OnSetVolume(v)
+		if start {
+			go s.a.setVolumes()
+		}
 	default:
 		answer(rsRejected, 0x00) // invalid command
+	}
+}
+
+func (a *Agent) setVolumes() {
+	for {
+		a.mu.Lock()
+		if !a.setFresh {
+			a.setting = false
+			a.mu.Unlock()
+			return
+		}
+		v := a.setVol
+		a.setFresh = false
+		a.mu.Unlock()
+		a.OnSetVolume(v)
 	}
 }
 
