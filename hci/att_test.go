@@ -262,6 +262,39 @@ func TestATTServerWriteRequest(t *testing.T) {
 	}
 }
 
+func TestATTServerWriteCommand(t *testing.T) {
+	s, f := newTestATT(t)
+
+	svc := s.ATT.AddLocalAttribute(AttributeTypeService, 0,
+		UUIDPrimaryService.UUID(), 0, nil)
+	chr := s.ATT.AddLocalAttribute(AttributeTypeCharacteristic, svc,
+		UUIDCharacteristic.UUID(), 0, nil)
+	val := s.ATT.AddLocalAttribute(AttributeTypeCharacteristicValue, chr,
+		ble.New16BitUUID(0x2a19), 0, nil)
+
+	var written []byte
+	s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
+		CharacteristicHandler{
+			WriteValue: func(data []byte) (int, error) {
+				written = append([]byte{}, data...)
+				return len(data), nil
+			},
+		})
+
+	sent := len(f.tx)
+	pdu := []byte{OpWriteCmd, byte(val), byte(val >> 8), 0xaa, 0xbb}
+	if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
+		t.Fatalf("handleData: %v", err)
+	}
+
+	if !bytes.Equal(written, []byte{0xaa, 0xbb}) {
+		t.Errorf("handler saw %#v; want aa bb", written)
+	}
+	if len(f.tx) != sent {
+		t.Errorf("%d packets sent; a write command has no response", len(f.tx)-sent)
+	}
+}
+
 func TestATTServerWriteCCCD(t *testing.T) {
 	s, f := newTestATT(t)
 

@@ -894,6 +894,9 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 			println("att.handleData: OpWriteCmd")
 		}
 
+		attrHandle := binary.LittleEndian.Uint16(buf[1:])
+		a.handleWriteCmd(attrHandle, buf[3:])
+
 	case OpWriteResponse:
 		if debug {
 			println("att.handleData: OpWriteResponse")
@@ -1266,6 +1269,20 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 	}
 
 	return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttWriteNotPermitted)
+}
+
+// handleWriteCmd stores a value from a Write Command. It has no response,
+// not even an error. See Core v5.4 Vol 3 Part F section 3.4.5.3.
+func (a *ATT) handleWriteCmd(attrHandle uint16, data []byte) {
+	attr := a.findAttribute(attrHandle)
+	if attr == nil || attr.typ != AttributeTypeCharacteristicValue {
+		return
+	}
+
+	c := a.findCharacteristic(attr.parent)
+	if c != nil && c.handler.WriteValue != nil {
+		c.handler.WriteValue(data)
+	}
 }
 
 // startRequest marks a request as pending and clears the last response.
