@@ -625,9 +625,10 @@ func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
 		s.drop(label, c)
 		return nil, err
 	}
-	defer c.T.Stop()
+	// Stop the timer before the call goes back to the free list, where another request may take it.
 	select {
 	case p := <-c.C:
+		c.T.Stop()
 		s.mu.Lock()
 		s.calls.Put(c)
 		s.mu.Unlock()
@@ -653,9 +654,11 @@ func (s *Session) request(signal byte, params ...byte) ([]byte, error) {
 			return nil, errBadMsg
 		}
 	case <-c.T.Start(5 * time.Second):
+		c.T.Stop()
 		s.drop(label, c)
 		return nil, errTimeout
 	case <-s.done:
+		c.T.Stop()
 		return nil, ErrClosed
 	}
 }
