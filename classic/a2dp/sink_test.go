@@ -260,3 +260,49 @@ func TestSinkTakesASecondSource(t *testing.T) {
 		}
 	}
 }
+
+// Both sides start the stream at once: both succeed and OnStream runs once.
+func TestBothStartAtOnce(t *testing.T) {
+	sink, phone, _ := sinkSetup(t, func() bool { return true })
+	var mu sync.Mutex
+	var sst *avdtp.Stream
+	streams := 0
+	sink.OnStream = func(st *avdtp.Stream) {
+		mu.Lock()
+		sst = st
+		streams++
+		mu.Unlock()
+	}
+	ds, err := phone.Speakers(2 * time.Second)
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("found %+v %v", ds, err)
+	}
+	st, err := phone.Connect(ds[0].Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if err := st.Suspend(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		other := sst
+		mu.Unlock()
+		errs := make(chan error, 2)
+		go func() { errs <- st.Start() }()
+		go func() { errs <- other.Start() }()
+		for k := 0; k < 2; k++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("start %d: %v", i, err)
+			}
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if streams != 11 {
+		t.Fatalf("OnStream ran %d times for 11 starts", streams)
+	}
+}
