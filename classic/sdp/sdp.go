@@ -133,7 +133,7 @@ func Parse(b []byte) (Elem, []byte, error) {
 	default:
 		return Elem{}, nil, errBad
 	}
-	if n > len(b) {
+	if uint(n) > uint(len(b)) { // n is negative on 32-bit targets from 0x80000000
 		return Elem{}, nil, errBad
 	}
 	return Elem{Type: t, Data: b[:n]}, b[n:], nil
@@ -507,6 +507,9 @@ func answer(recs []Record, req []byte, mtu int) []byte {
 	}
 	if room := mtu - 5 - 2 - 3; max > room {
 		max = room
+	}
+	if max < 1 {
+		max = 1
 	}
 	part := full[off:]
 	next := []byte{0}
