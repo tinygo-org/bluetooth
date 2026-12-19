@@ -59,6 +59,7 @@ type Mux struct {
 	// RxSlots, when set before the first link, reuses that many receive buffers
 	// per link, sparing a microcontroller's GC. A packet from Read is then valid
 	// until the next Read on its channel, or until the channel closes.
+	// While no slot is free, packets over 128 bytes are dropped (Link.NoSlot).
 	RxSlots int
 
 	h      *hcihost.Host
@@ -101,6 +102,9 @@ func (m *Mux) connected(c *hcihost.Conn) {
 		l.rx = make(chan pkt, m.RxSlots/2)
 		l.ring = m.takeRing()
 	}
+	// Nothing bigger than our channels take is reassembled. Signaling may
+	// use up to the payload of a 3-DH5 packet.
+	c.MaxRx = 4 + max(m.MTU, 1021)
 	m.mu.Lock()
 	m.links[c] = l
 	m.mu.Unlock()
@@ -137,6 +141,7 @@ type Link struct {
 
 	rx      chan pkt
 	Dropped int // packets lost because the link's queue was full
+	NoSlot  int // packets lost because no receive slot was free (Mux.RxSlots)
 
 	ring *rxRing // nil: each packet gets its own buffer
 
@@ -154,7 +159,11 @@ func (l *Link) data(pdu []byte) {
 		l.Dropped++
 		return
 	}
-	p := l.ring.take(pdu)
+	p, ok := l.ring.take(pdu)
+	if !ok {
+		l.NoSlot++
+		return
+	}
 	select {
 	case l.rx <- p:
 	default:
@@ -602,8 +611,10 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	}
 	ch.rdMu.Lock()
 	defer ch.rdMu.Unlock()
+	// The timer is left running, not stopped. On TinyGo, Reset of a stopped
+	// timer allocates a timer node when the free list is empty, which it is
+	// after each collection. A running timer keeps its node.
 	tc := ch.timer.Start(d)
-	defer ch.timer.Stop()
 	select {
 	case p := <-ch.in:
 		return ch.hold(p), nil

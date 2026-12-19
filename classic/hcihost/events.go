@@ -284,6 +284,13 @@ func (h *Host) acl(handle uint16, start bool, d []byte) error {
 	if c.rxWant < 0 && len(c.rx) >= 4 {
 		c.rxWant = 4 + int(le16(c.rx))
 	}
+	if c.MaxRx > 0 && (c.rxWant > c.MaxRx || len(c.rx) > c.MaxRx) {
+		// Too big: drop it and its continuations. The length is up to the
+		// other side, and the buffer keeps the size it grew to.
+		c.rx = c.rx[:0]
+		c.rxWant = 0
+		return nil
+	}
 	if c.rxWant > 0 && len(c.rx) >= c.rxWant {
 		c.Data(c.rx[:c.rxWant])
 		c.rxWant = 0
