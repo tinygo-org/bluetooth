@@ -102,6 +102,9 @@ func (m *Mux) connected(c *hcihost.Conn) {
 		l.rx = make(chan pkt, m.RxSlots/2)
 		l.ring = m.takeRing()
 	}
+	// Nothing bigger than our channels take is reassembled. Signaling may
+	// use up to the payload of a 3-DH5 packet.
+	c.MaxRx = 4 + max(m.MTU, 1021)
 	m.mu.Lock()
 	m.links[c] = l
 	m.mu.Unlock()

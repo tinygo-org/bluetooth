@@ -104,6 +104,9 @@ type Conn struct {
 	// Data receives each whole incoming L2CAP packet, valid only during the
 	// call.
 	Data func(pdu []byte)
+	// MaxRx, when set, is the largest incoming L2CAP packet, header included.
+	// A bigger one is dropped as it arrives, not reassembled.
+	MaxRx int
 
 	h      *Host
 	rx     []byte
