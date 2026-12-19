@@ -108,12 +108,13 @@ type Agent struct {
 	// OnButton is told of buttons pressed and released on the other device, each in its own goroutine.
 	OnButton func(s *Session, b Button, pressed bool)
 	// OnSetVolume, when set, gives us a volume the other device may set (0-127).
-	// Calls come in order from one goroutine, and skip values that are already old.
+	// By default, calls come in order from one goroutine and skip values that
+	// are already old. With QuickSetVolume, see there.
 	OnSetVolume func(v byte)
-	// QuickSetVolume says OnSetVolume returns at once. It is then called on the
-	// session's reader for every volume, and no goroutine is started. A source
-	// sends a volume for each step of its slider, and each new goroutine takes
-	// a stack, kilobytes on a microcontroller.
+	// QuickSetVolume calls OnSetVolume on the session's reader for every
+	// volume, with no goroutine started (each one costs a stack on a
+	// microcontroller). OnSetVolume must then return at once. With two
+	// sessions, calls may run at the same time.
 	QuickSetVolume bool
 	// OnVolume is told when the other device's volume changes (after Session.WatchVolume).
 	OnVolume func(s *Session, v byte)
@@ -236,9 +237,8 @@ func (s *Session) Link() *l2cap.Link { return s.ch.Link() }
 // Close ends the session.
 func (s *Session) Close() error { return s.ch.Close() }
 
-// SetsVolume reports whether the other device has set our volume with
-// SetAbsoluteVolume. A source that does sends its audio at full scale and
-// leaves the volume to us.
+// SetsVolume reports whether the other device has set our volume. Such a
+// source sends its audio at full scale.
 func (s *Session) SetsVolume() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -386,21 +386,19 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 		s.mu.Lock()
 		s.setsVolume = true
 		s.mu.Unlock()
-		if s.a.QuickSetVolume {
-			s.a.mu.Lock()
-			s.a.volume = v
-			s.a.mu.Unlock()
-			_ = s.sendAVC(label, true, rsAccepted, opVendor, int(pdu), v)
-			s.a.OnSetVolume(v)
-			return
-		}
+		quick, start := s.a.QuickSetVolume, false
 		s.a.mu.Lock()
-		s.a.volume, s.a.setVol, s.a.setFresh = v, v, true
-		start := !s.a.setting
-		s.a.setting = true
+		s.a.volume = v
+		if !quick {
+			s.a.setVol, s.a.setFresh = v, true
+			start = !s.a.setting
+			s.a.setting = true
+		}
 		s.a.mu.Unlock()
 		_ = s.sendAVC(label, true, rsAccepted, opVendor, int(pdu), v)
-		if start {
+		if quick {
+			s.a.OnSetVolume(v)
+		} else if start {
 			go s.a.setVolumes()
 		}
 	default:
