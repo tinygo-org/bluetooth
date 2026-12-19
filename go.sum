@@ -18,8 +18,8 @@ github.com/sirupsen/logrus v1.9.3 h1:dueUQJ1C2q9oE3F7wvmSGAaVtTmUizReu6fjN8uqzbQ
 github.com/sirupsen/logrus v1.9.3/go.mod h1:naHLuLoDiP4jHNo9R0sCBMtWGeIprob74mVsIT4qYEQ=
 github.com/soypat/cyw43439 v0.2.1-0.20261217132633-a918de374e31 h1:418MCXNS8stX118LhY9oPVDJqFmuVlr08d5tDs83j1M=
 github.com/soypat/cyw43439 v0.2.1-0.20261217132633-a918de374e31/go.mod h1:PXS9E4wJ2f3BK3Vqf//gw1tE2kipMlNuubNm5au5RGc=
-github.com/soypat/lcrypto v0.0.0-20261216174206-404456c8f75f h1:3jG+HB5CjhTO2cfA4wA2EGzBHFnRyrYSuEm9QkWDXIs=
-github.com/soypat/lcrypto v0.0.0-20261216174206-404456c8f75f/go.mod h1:duxqx3gve/7T01FBwD/NsAr0nT2NbIcdoMZGiugk/as=
+github.com/soypat/lcrypto v0.0.0-20261221164439-d1ac9079dd84 h1:wpelkRIRyxaJ2nOASMF5G89yy17G3bA7NojYwtxCy60=
+github.com/soypat/lcrypto v0.0.0-20261221164439-d1ac9079dd84/go.mod h1:duxqx3gve/7T01FBwD/NsAr0nT2NbIcdoMZGiugk/as=
 github.com/soypat/lneto v0.4.1-0.20261215172149-d121c124f3d9 h1:1q8elvVM8yqHk5VpVu5KtuFcZuv22TGSVSKbLrYxX+k=
 github.com/soypat/lneto v0.4.1-0.20261215172149-d121c124f3d9/go.mod h1:Be5PjwoYukvHFiUXxpYi8+ppH2F/gw/vjGBvFdv+Ti8=
 github.com/soypat/seqs v0.0.0-20260125140838-2c1c6b1bd69e h1:xF3R+8683ngGNUeIy8PHJZiJZ/XIw+hlGgxg572P0Mw=

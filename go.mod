@@ -7,7 +7,7 @@ require (
 	github.com/godbus/dbus/v5 v5.1.0
 	github.com/saltosystems/winrt-go v0.0.0-20261015065339-8ef619c103a3
 	github.com/soypat/cyw43439 v0.2.1-0.20261217132633-a918de374e31
-	github.com/soypat/lcrypto v0.0.0-20261216174206-404456c8f75f
+	github.com/soypat/lcrypto v0.0.0-20261221164439-d1ac9079dd84
 	github.com/tinygo-org/cbgo v0.1.0
 	golang.org/x/crypto v0.26.0
 	golang.org/x/sys v0.23.0
