@@ -611,8 +611,10 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	}
 	ch.rdMu.Lock()
 	defer ch.rdMu.Unlock()
+	// The timer is left running, not stopped. On TinyGo, Reset of a stopped
+	// timer allocates a timer node when the free list is empty, which it is
+	// after each collection. A running timer keeps its node.
 	tc := ch.timer.Start(d)
-	defer ch.timer.Stop()
 	select {
 	case p := <-ch.in:
 		return ch.hold(p), nil

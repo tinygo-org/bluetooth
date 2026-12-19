@@ -1,6 +1,7 @@
 package wait
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
@@ -69,5 +70,19 @@ func TestCalls(t *testing.T) {
 	})
 	if n != 0 {
 		t.Fatalf("%v allocations per request", n)
+	}
+}
+
+// A running timer starts again without allocating, also after a collection.
+func TestTimerRestartAllocs(t *testing.T) {
+	var w Timer
+	w.Start(time.Hour)
+	n := testing.AllocsPerRun(20, func() {
+		runtime.GC()
+		w.Start(time.Hour)
+	})
+	w.Stop()
+	if n != 0 {
+		t.Fatalf("%v allocations per start", n)
 	}
 }

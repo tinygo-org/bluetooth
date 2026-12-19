@@ -94,3 +94,28 @@ func TestNoSlotDropsBigPackets(t *testing.T) {
 		t.Fatalf("with a free slot: queued %d, no slot %d", len(l.rx), l.NoSlot)
 	}
 }
+
+// Read leaves its timer running, and a fire from an earlier Read does not
+// end a later one.
+func TestReadTimerLeftRunning(t *testing.T) {
+	ch := &Channel{in: make(chan pkt, 1), closed: make(chan struct{})}
+	r := newRing(2, 8)
+	if _, err := ch.Read(time.Millisecond); err != errTimeout {
+		t.Fatalf("read with nothing: %v", err)
+	}
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		ch.deliver(must(r.take([]byte{8})))
+	}()
+	if p, err := ch.Read(10 * time.Millisecond); err != nil || p[0] != 8 {
+		t.Fatalf("read %v %v", p, err)
+	}
+	time.Sleep(30 * time.Millisecond) // the timer fires meanwhile
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		ch.deliver(must(r.take([]byte{9})))
+	}()
+	if p, err := ch.Read(time.Second); err != nil || p[0] != 9 {
+		t.Fatalf("read after an old fire: %v %v", p, err)
+	}
+}
