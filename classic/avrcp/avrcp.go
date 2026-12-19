@@ -213,9 +213,10 @@ type Session struct {
 	mu         sync.Mutex
 	label      byte
 	calls      wait.Calls
-	watchLabel int // our volume registration with them (-1: none)
-	lastVolume int // their volume as last heard (-1: not yet)
-	theirWatch int // their volume registration with us (-1: none)
+	watchLabel int  // our volume registration with them (-1: none)
+	lastVolume int  // their volume as last heard (-1: not yet)
+	theirWatch int  // their volume registration with us (-1: none)
+	setsVolume bool // they have set our volume
 	done       chan struct{}
 	txMu       sync.Mutex
 	tx         [64]byte
@@ -229,6 +230,15 @@ func (s *Session) Link() *l2cap.Link { return s.ch.Link() }
 
 // Close ends the session.
 func (s *Session) Close() error { return s.ch.Close() }
+
+// SetsVolume reports whether the other device has set our volume with
+// SetAbsoluteVolume. A source that does sends its audio at full scale and
+// leaves the volume to us.
+func (s *Session) SetsVolume() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setsVolume
+}
 
 func (s *Session) run() {
 	defer func() {
@@ -368,6 +378,9 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 			return
 		}
 		v := params[0] & MaxVolume
+		s.mu.Lock()
+		s.setsVolume = true
+		s.mu.Unlock()
 		s.a.mu.Lock()
 		s.a.volume, s.a.setVol, s.a.setFresh = v, v, true
 		start := !s.a.setting
