@@ -59,6 +59,7 @@ type Mux struct {
 	// RxSlots, when set before the first link, reuses that many receive buffers
 	// per link, sparing a microcontroller's GC. A packet from Read is then valid
 	// until the next Read on its channel, or until the channel closes.
+	// While no slot is free, packets over 128 bytes are dropped (Link.NoSlot).
 	RxSlots int
 
 	h      *hcihost.Host
@@ -137,6 +138,7 @@ type Link struct {
 
 	rx      chan pkt
 	Dropped int // packets lost because the link's queue was full
+	NoSlot  int // packets lost because no receive slot was free (Mux.RxSlots)
 
 	ring *rxRing // nil: each packet gets its own buffer
 
@@ -154,7 +156,11 @@ func (l *Link) data(pdu []byte) {
 		l.Dropped++
 		return
 	}
-	p := l.ring.take(pdu)
+	p, ok := l.ring.take(pdu)
+	if !ok {
+		l.NoSlot++
+		return
+	}
 	select {
 	case l.rx <- p:
 	default:
