@@ -133,6 +133,7 @@ func (st *Stream) mediaOpen(ch *l2cap.Channel) bool {
 	}
 	st.media = ch
 	st.state = stateOpen
+	ch.SetLossy(true) // audio: dropped rather than queued in new buffers when the reader is behind
 	close(st.opened)
 	st.mu.Unlock()
 	// Closing the media channel ends the stream.

@@ -6,6 +6,7 @@ package l2cap
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tinygo.org/x/bluetooth/classic/hcihost"
@@ -59,7 +60,8 @@ type Mux struct {
 	// RxSlots, when set before the first link, reuses that many receive buffers
 	// per link, sparing a microcontroller's GC. A packet from Read is then valid
 	// until the next Read on its channel, or until the channel closes.
-	// While no slot is free, packets over 128 bytes are dropped (Link.NoSlot).
+	// While no slot is free, packets for a lossy channel (Channel.SetLossy) are
+	// dropped (Link.NoSlot), and others get their own buffer.
 	RxSlots int
 
 	h      *hcihost.Host
@@ -102,9 +104,8 @@ func (m *Mux) connected(c *hcihost.Conn) {
 		l.rx = make(chan pkt, m.RxSlots/2)
 		l.ring = m.takeRing()
 	}
-	// Nothing bigger than our channels take is reassembled. Signaling may
-	// use up to the payload of a 3-DH5 packet.
-	c.MaxRx = 4 + max(m.MTU, 1021)
+	// Nothing bigger than our channels or signaling take is reassembled.
+	c.MaxRx = 4 + max(m.MTU, maxSignaling)
 	m.mu.Lock()
 	m.links[c] = l
 	m.mu.Unlock()
@@ -141,13 +142,17 @@ type Link struct {
 
 	rx      chan pkt
 	Dropped int // packets lost because the link's queue was full
-	NoSlot  int // packets lost because no receive slot was free (Mux.RxSlots)
+	NoSlot  int // lossy channels' packets lost while no receive slot was free
 
 	ring *rxRing // nil: each packet gets its own buffer
 
 	sigMu  sync.Mutex
 	sigBuf [64]byte
 }
+
+// maxSignaling is the largest signaling packet taken: the payload of one
+// 3-DH5 baseband packet (Core Spec, Vol 2, Part B, 6.7, packet summary).
+const maxSignaling = 1021
 
 // Conn is the ACL link.
 func (l *Link) Conn() *hcihost.Conn { return l.c }
@@ -161,8 +166,11 @@ func (l *Link) data(pdu []byte) {
 	}
 	p, ok := l.ring.take(pdu)
 	if !ok {
-		l.NoSlot++
-		return
+		if l.lossy(pdu) {
+			l.NoSlot++
+			return
+		}
+		p = pkt{b: append([]byte(nil), pdu...)}
 	}
 	select {
 	case l.rx <- p:
@@ -170,6 +178,17 @@ func (l *Link) data(pdu []byte) {
 		p.put()
 		l.Dropped++
 	}
+}
+
+// lossy reports whether pdu is for a lossy channel (Channel.SetLossy).
+func (l *Link) lossy(pdu []byte) bool {
+	if len(pdu) < 4 {
+		return false
+	}
+	l.mu.Lock()
+	ch := l.chans[le16(pdu[2:])]
+	l.mu.Unlock()
+	return ch != nil && ch.lossy.Load()
 }
 
 func (l *Link) run() {
@@ -497,12 +516,18 @@ type Channel struct {
 	rdMu  sync.Mutex
 	timer wait.Timer
 
+	lossy atomic.Bool
+
 	txMu sync.Mutex
 	tx   []byte
 }
 
 // Link is the channel's link.
 func (ch *Channel) Link() *Link { return ch.l }
+
+// SetLossy marks a channel whose packets may be dropped while no receive slot
+// is free (Mux.RxSlots), such as an audio stream's.
+func (ch *Channel) SetLossy(on bool) { ch.lossy.Store(on) }
 
 // configure sends our settings (just the MTU).
 func (ch *Channel) configure() {
@@ -561,6 +586,11 @@ func (ch *Channel) shut(err error) {
 			later.Run(f)
 		}
 		ch.onClose = nil
+		// The timer Read left running. A Read still waiting stops it itself.
+		if ch.rdMu.TryLock() {
+			ch.timer.Stop()
+			ch.rdMu.Unlock()
+		}
 	}
 }
 
@@ -611,14 +641,15 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	}
 	ch.rdMu.Lock()
 	defer ch.rdMu.Unlock()
-	// The timer is left running, not stopped. On TinyGo, Reset of a stopped
-	// timer allocates a timer node when the free list is empty, which it is
-	// after each collection. A running timer keeps its node.
+	// The timer is left running: on TinyGo, restarting a stopped timer
+	// allocates after a collection. This saves the allocation only while
+	// packets come before the timeout; a timer that fires is freed.
 	tc := ch.timer.Start(d)
 	select {
 	case p := <-ch.in:
 		return ch.hold(p), nil
 	case <-ch.closed:
+		ch.timer.Stop()
 		return nil, ch.err
 	case <-tc:
 		return nil, errTimeout

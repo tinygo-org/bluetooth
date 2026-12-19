@@ -11,7 +11,7 @@ func TestReadAllocs(t *testing.T) {
 	r := newRing(2, 8)
 	ch.Read(time.Microsecond)
 	n := testing.AllocsPerRun(50, func() {
-		ch.in <- must(r.take([]byte{1, 2, 3}))
+		ch.in <- takeAny(r, []byte{1, 2, 3})
 		if _, err := ch.Read(time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -47,7 +47,7 @@ func TestDataAllocs(t *testing.T) {
 func TestRingReuse(t *testing.T) {
 	m := &Mux{MTU: 60, RxSlots: 4}
 	r := m.takeRing()
-	old := must(r.take([]byte{1}))
+	old := takeAny(r, []byte{1})
 	m.spare = append(m.spare, r)
 	if r2 := m.takeRing(); r2 != r || len(r2.free) != 4 {
 		t.Fatal("ring not reused with all slots free")
