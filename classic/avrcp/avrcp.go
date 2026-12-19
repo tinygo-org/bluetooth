@@ -110,6 +110,11 @@ type Agent struct {
 	// OnSetVolume, when set, gives us a volume the other device may set (0-127).
 	// Calls come in order from one goroutine, and skip values that are already old.
 	OnSetVolume func(v byte)
+	// QuickSetVolume says OnSetVolume returns at once. It is then called on the
+	// session's reader for every volume, and no goroutine is started. A source
+	// sends a volume for each step of its slider, and each new goroutine takes
+	// a stack, kilobytes on a microcontroller.
+	QuickSetVolume bool
 	// OnVolume is told when the other device's volume changes (after Session.WatchVolume).
 	OnVolume func(s *Session, v byte)
 	// OnSession is told of each session the other device opens.
@@ -381,6 +386,14 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 		s.mu.Lock()
 		s.setsVolume = true
 		s.mu.Unlock()
+		if s.a.QuickSetVolume {
+			s.a.mu.Lock()
+			s.a.volume = v
+			s.a.mu.Unlock()
+			_ = s.sendAVC(label, true, rsAccepted, opVendor, int(pdu), v)
+			s.a.OnSetVolume(v)
+			return
+		}
 		s.a.mu.Lock()
 		s.a.volume, s.a.setVol, s.a.setFresh = v, v, true
 		start := !s.a.setting
