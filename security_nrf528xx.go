@@ -3,10 +3,12 @@
 package bluetooth
 
 import (
-	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"runtime/volatile"
 	"time"
+
+	"github.com/soypat/lcrypto/p256"
 )
 
 /*
@@ -48,7 +50,7 @@ var (
 	ownPubkey      C.ble_gap_lesc_p256_pk_t // our LESC public key, in SMP format
 	peerPubkey     C.ble_gap_lesc_p256_pk_t // the SoftDevice stores the peer key here
 	lescDHKey      C.ble_gap_lesc_dhkey_t
-	lescPrivateKey *ecdh.PrivateKey
+	lescExchanger  p256.Exchanger
 	staticPasskey  [6]C.uint8_t
 	authKeyBuf     [6]C.uint8_t
 
@@ -521,71 +523,34 @@ func passkeyString() string {
 	return string(passkey[:])
 }
 
-// sdRand fills the buffer with random bytes from the SoftDevice random pool.
-// The pool is smaller than a P-256 key seed and refills slowly, so the buffer
-// is filled in as many steps as needed. The RNG peripheral itself is owned by
-// the SoftDevice, so crypto/rand must not be used.
-func sdRand(buf []byte) {
-	for len(buf) > 0 {
-		var available C.uint8_t
-		C.sd_rand_application_bytes_available_get(&available)
-		n := int(available)
-		if n == 0 {
-			time.Sleep(time.Millisecond)
-			continue
-		}
-		if n > len(buf) {
-			n = len(buf)
-		}
-		if C.sd_rand_application_vector_get((*C.uint8_t)(&buf[0]), C.uint8_t(n)) == 0 {
-			buf = buf[n:]
-		}
-	}
-}
-
 // lescGenerateKeypair generates the P-256 keypair used for LE Secure
 // Connections and stores the public key in ownPubkey, in the SMP format the
 // SoftDevice expects: X and Y coordinates, both little-endian.
 func lescGenerateKeypair() error {
-	var seed [32]byte
-	for {
-		sdRand(seed[:])
-		privateKey, err := ecdh.P256().NewPrivateKey(seed[:])
-		if err != nil {
-			// The seed was out of range for a P-256 scalar; try again.
-			continue
-		}
-		lescPrivateKey = privateKey
-		// SEC1 uncompressed format: 0x04 || X (big-endian) || Y (big-endian).
-		publicKey := privateKey.PublicKey().Bytes()
-		for i := 0; i < 32; i++ {
-			ownPubkey.pk[i] = C.uint8_t(publicKey[1+31-i])
-			ownPubkey.pk[32+i] = C.uint8_t(publicKey[33+31-i])
-		}
-		return nil
+	// SEC1 uncompressed format: 0x04 || X (big-endian) || Y (big-endian).
+	var publicKey [p256.ShareSize]byte
+	if _, err := lescExchanger.ClientGenerateRekey(publicKey[:], rand.Reader); err != nil {
+		return err
 	}
+	for i := 0; i < 32; i++ {
+		ownPubkey.pk[i] = C.uint8_t(publicKey[1+31-i])
+		ownPubkey.pk[32+i] = C.uint8_t(publicKey[33+31-i])
+	}
+	return nil
 }
 
 // lescComputeAndReply computes the LESC DHKey from our private key and the
 // peer public key received during pairing, and hands it to the SoftDevice.
 func lescComputeAndReply(connHandle C.uint16_t) {
-	var raw [65]byte
+	var raw [p256.ShareSize]byte
 	raw[0] = 4 // SEC1 uncompressed point
 	for i := 0; i < 32; i++ {
 		raw[1+i] = byte(peerPubkey.pk[31-i])
 		raw[33+i] = byte(peerPubkey.pk[63-i])
 	}
-	peerKey, err := ecdh.P256().NewPublicKey(raw[:])
-	if err != nil {
-		// Invalid peer public key (not a point on the curve): abort pairing.
-		if debug {
-			println("lesc dhkey: invalid peer public key:", err.Error())
-		}
-		C.sd_ble_gap_disconnect(connHandle, C.BLE_HCI_AUTHENTICATION_FAILURE)
-		return
-	}
-	shared, err := lescPrivateKey.ECDH(peerKey)
-	if err != nil {
+	// ClientShared rejects a peer public key that is not on the curve.
+	var shared [p256.SharedSize]byte
+	if _, err := lescExchanger.ClientShared(shared[:], raw[:]); err != nil {
 		if debug {
 			println("lesc dhkey: ECDH failed:", err.Error())
 		}
