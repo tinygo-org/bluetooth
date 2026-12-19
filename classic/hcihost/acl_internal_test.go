@@ -4,9 +4,8 @@ package hcihost
 
 import "testing"
 
-// An L2CAP packet longer than MaxRx is dropped with its continuations, and
-// not reassembled in a buffer that grows to its length. One that fits is
-// still delivered.
+// A packet over MaxRx is dropped with its continuations, without growing the
+// buffer. One that fits is delivered.
 func TestACLTooBigDropped(t *testing.T) {
 	var got [][]byte
 	c := &Conn{Handle: 1, MaxRx: 4 + 100, Data: func(p []byte) { got = append(got, append([]byte(nil), p...)) }}

@@ -40,14 +40,8 @@ func (r *rxRing) reset() {
 	r.mu.Unlock()
 }
 
-// rxSmall is the largest packet that gets its own buffer when no slot is free.
-// Signaling and remote control packets are this small, media packets are not.
-const rxSmall = 128
-
-// take copies pdu into a free slot. With no slot free, a packet of up to
-// rxSmall bytes goes into a new buffer, and a bigger one is dropped (ok is
-// false): the readers are behind, and a new buffer for each media packet
-// until they catch up can take all of a microcontroller's heap.
+// take copies pdu into a free slot, or into a new buffer without a ring or for
+// a packet too big for a slot. ok is false when all slots are in use.
 func (r *rxRing) take(pdu []byte) (p pkt, ok bool) {
 	if r != nil && len(pdu) <= cap(r.bufs[0]) {
 		r.mu.Lock()
@@ -59,9 +53,7 @@ func (r *rxRing) take(pdu []byte) (p pkt, ok bool) {
 			return pkt{b: append(r.bufs[i][:0], pdu...), r: r, slot: i + 1, gen: gen}, true
 		}
 		r.mu.Unlock()
-		if len(pdu) > rxSmall {
-			return pkt{}, false
-		}
+		return pkt{}, false
 	}
 	return pkt{b: append([]byte(nil), pdu...)}, true
 }

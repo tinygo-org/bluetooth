@@ -9,9 +9,8 @@ type Timer struct {
 	t *time.Timer
 }
 
-// Start starts the timer for d and returns its channel. For d <= 0 it returns
-// nil, which never fires. A timer that is still running starts again, and a
-// fire that was not received is dropped.
+// Start starts the timer for d and returns its channel; nil for d <= 0. A
+// running timer starts again, dropping a fire nobody received.
 func (w *Timer) Start(d time.Duration) <-chan time.Time {
 	if d <= 0 {
 		return nil
