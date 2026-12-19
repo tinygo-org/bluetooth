@@ -26,3 +26,5 @@ require (
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
 	golang.org/x/term v0.23.0 // indirect
 )
+
+replace github.com/soypat/lcrypto => github.com/hybridgroup/lcrypto v0.0.0-20261219151604-308afeeaaa74
