@@ -28,20 +28,20 @@ func TestHeldPacket(t *testing.T) {
 	r := newRing(2, 16)
 	a := &Channel{in: make(chan pkt, 4), closed: make(chan struct{})}
 	b := &Channel{in: make(chan pkt, 4), closed: make(chan struct{})}
-	a.deliver(r.take([]byte("held")))
+	a.deliver(must(r.take([]byte("held"))))
 	p, err := a.Read(time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		b.deliver(r.take(bytes.Repeat([]byte{byte(i)}, 4)))
+		b.deliver(must(r.take(bytes.Repeat([]byte{byte(i)}, 4))))
 	}
 	for i := 0; i < 4; i++ {
 		q, err := b.Read(time.Second)
 		if err != nil || q[0] != byte(i) {
 			t.Fatalf("packet %d: %v %v", i, q, err)
 		}
-		b.deliver(r.take([]byte("over")))
+		b.deliver(must(r.take([]byte("over"))))
 	}
 	if string(p) != "held" {
 		t.Fatalf("held packet changed to %q", p)
@@ -56,14 +56,41 @@ func TestHeldPacket(t *testing.T) {
 func TestShutFrees(t *testing.T) {
 	r := newRing(3, 8)
 	ch := &Channel{in: make(chan pkt, 4), closed: make(chan struct{})}
-	ch.deliver(r.take([]byte{1}))
-	ch.deliver(r.take([]byte{2}))
-	ch.deliver(r.take([]byte{3}))
+	ch.deliver(must(r.take([]byte{1})))
+	ch.deliver(must(r.take([]byte{2})))
+	ch.deliver(must(r.take([]byte{3})))
 	if _, err := ch.Read(time.Second); err != nil {
 		t.Fatal(err)
 	}
 	ch.shut(ErrClosed)
 	if len(r.free) != 3 {
 		t.Fatalf("%d free slots after close, want 3", len(r.free))
+	}
+}
+
+func must(p pkt, ok bool) pkt {
+	if !ok {
+		panic("no receive slot")
+	}
+	return p
+}
+
+// With every slot in use, a small packet (signaling) still gets its own
+// buffer, and a bigger one (media) is dropped and counted.
+func TestNoSlotDropsBigPackets(t *testing.T) {
+	l := &Link{rx: make(chan pkt, 4), ring: newRing(1, 4+300)}
+	l.data([]byte{1, 1, 1}) // takes the only slot
+	l.data([]byte{2, 2, 2}) // small: its own buffer
+	if len(l.rx) != 2 || l.Dropped != 0 || l.NoSlot != 0 {
+		t.Fatalf("queued %d, dropped %d, no slot %d", len(l.rx), l.Dropped, l.NoSlot)
+	}
+	l.data(make([]byte, rxSmall+1)) // media: dropped
+	if len(l.rx) != 2 || l.NoSlot != 1 {
+		t.Fatalf("queued %d, no slot %d", len(l.rx), l.NoSlot)
+	}
+	(<-l.rx).put() // the reader is done with the first
+	l.data(make([]byte, rxSmall+1))
+	if len(l.rx) != 2 || l.NoSlot != 1 {
+		t.Fatalf("with a free slot: queued %d, no slot %d", len(l.rx), l.NoSlot)
 	}
 }
