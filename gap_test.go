@@ -377,3 +377,113 @@ func TestBuildHCIPayloads(t *testing.T) {
 		})
 	}
 }
+
+func TestDuration(t *testing.T) {
+	tests := []struct {
+		d    Duration
+		want time.Duration
+	}{
+		{0, 0},
+		{1, 625 * time.Microsecond},
+		{16, 10 * time.Millisecond},
+		{0xFFFF, 65535 * 625 * time.Microsecond},
+	}
+	for _, tt := range tests {
+		if got := tt.d.Duration(); got != tt.want {
+			t.Errorf("Duration(%d).Duration() = %v, want %v", tt.d, got, tt.want)
+		}
+		if got := NewDuration(tt.want); got != tt.d {
+			t.Errorf("NewDuration(%v) = %d, want %d", tt.want, got, tt.d)
+		}
+	}
+}
+
+func TestAdvertisementFields(t *testing.T) {
+	uuid := New16BitUUID(0x180D)
+	md := []ManufacturerDataElement{{CompanyID: 0xFFFF, Data: []byte{1, 2}}}
+	sd := []ServiceDataElement{{UUID: uuid, Data: []byte{3, 4}}}
+	var p AdvertisementPayload = &advertisementFields{AdvertisementFields{
+		LocalName:        "foo",
+		ServiceUUIDs:     []UUID{uuid},
+		ManufacturerData: md,
+		ServiceData:      sd,
+	}}
+	if got := p.LocalName(); got != "foo" {
+		t.Errorf("LocalName() = %q, want %q", got, "foo")
+	}
+	if !p.HasServiceUUID(uuid) {
+		t.Errorf("HasServiceUUID(%v) = false, want true", uuid)
+	}
+	if p.HasServiceUUID(New16BitUUID(0x180F)) {
+		t.Errorf("HasServiceUUID(0x180F) = true, want false")
+	}
+	if got := p.Bytes(); got != nil {
+		t.Errorf("Bytes() = %v, want nil", got)
+	}
+	if got := p.ManufacturerData(); !reflect.DeepEqual(got, md) {
+		t.Errorf("ManufacturerData() = %v, want %v", got, md)
+	}
+	if got := p.ServiceData(); !reflect.DeepEqual(got, sd) {
+		t.Errorf("ServiceData() = %v, want %v", got, sd)
+	}
+}
+
+func TestConnectionPriorityString(t *testing.T) {
+	tests := []struct {
+		p    ConnectionPriority
+		want string
+	}{
+		{ConnectionPriorityUnspecified, "unspecified"},
+		{ConnectionPriorityThroughput, "throughput"},
+		{ConnectionPriorityBalanced, "balanced"},
+		{ConnectionPriorityPowerSaving, "power-saving"},
+		{7, "ConnectionPriority(7)"},
+	}
+	for _, tt := range tests {
+		if got := tt.p.String(); got != tt.want {
+			t.Errorf("ConnectionPriority(%d).String() = %q, want %q", tt.p, got, tt.want)
+		}
+	}
+}
+
+func TestConnectionParamsWithDefaults(t *testing.T) {
+	defaults := ConnectionParams{
+		ConnectionTimeout: NewDuration(4 * time.Second),
+		MinInterval:       NewDuration(15 * time.Millisecond),
+		MaxInterval:       NewDuration(150 * time.Millisecond),
+		Timeout:           NewDuration(2 * time.Second),
+	}
+	set := ConnectionParams{
+		ConnectionTimeout: NewDuration(1 * time.Second),
+		MinInterval:       NewDuration(30 * time.Millisecond),
+		MaxInterval:       NewDuration(50 * time.Millisecond),
+		Timeout:           NewDuration(5 * time.Second),
+		Priority:          ConnectionPriorityBalanced,
+	}
+	tests := []struct {
+		name string
+		in   ConnectionParams
+		want ConnectionParams
+	}{
+		{"empty", ConnectionParams{}, defaults},
+		{"all set", set, set},
+		{
+			name: "only priority",
+			in:   ConnectionParams{Priority: ConnectionPriorityPowerSaving},
+			want: ConnectionParams{
+				ConnectionTimeout: defaults.ConnectionTimeout,
+				MinInterval:       defaults.MinInterval,
+				MaxInterval:       defaults.MaxInterval,
+				Timeout:           defaults.Timeout,
+				Priority:          ConnectionPriorityPowerSaving,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.in.withDefaults(); got != tt.want {
+				t.Errorf("withDefaults() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}

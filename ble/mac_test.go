@@ -265,3 +265,58 @@ func TestMAC_MarshalUnmarshalBinary(t *testing.T) {
 		})
 	}
 }
+
+func TestMACAddress(t *testing.T) {
+	mac := MAC{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
+	if got, want := mac.Address(), [6]uint8{0x06, 0x05, 0x04, 0x03, 0x02, 0x01}; got != want {
+		t.Errorf("MAC.Address() = %v, want %v", got, want)
+	}
+
+	tests := []struct {
+		name   string
+		random bool
+	}{
+		{"public", false},
+		{"random", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := NewMACAddress(mac, tt.random)
+			if addr.MAC != mac {
+				t.Errorf("MAC = %v, want %v", addr.MAC, mac)
+			}
+			if addr.IsRandom() != tt.random {
+				t.Errorf("IsRandom() = %v, want %v", addr.IsRandom(), tt.random)
+			}
+			addr.SetRandom(!tt.random)
+			if addr.IsRandom() != !tt.random {
+				t.Errorf("after SetRandom(%v) IsRandom() = %v", !tt.random, addr.IsRandom())
+			}
+		})
+	}
+}
+
+func TestMACAddressSet(t *testing.T) {
+	orig := MAC{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
+	tests := []struct {
+		name string
+		val  string
+		want MAC
+	}{
+		{"valid", "11:22:33:AA:BB:CC", MAC{0xCC, 0xBB, 0xAA, 0x33, 0x22, 0x11}},
+		{"invalid keeps old value", "11:22:33:aa:bb:cc", orig},
+		{"empty keeps old value", "", orig},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := NewMACAddress(orig, true)
+			addr.Set(tt.val)
+			if addr.MAC != tt.want {
+				t.Errorf("Set(%q) MAC = %v, want %v", tt.val, addr.MAC, tt.want)
+			}
+			if !addr.IsRandom() {
+				t.Errorf("Set(%q) changed the random flag", tt.val)
+			}
+		})
+	}
+}
