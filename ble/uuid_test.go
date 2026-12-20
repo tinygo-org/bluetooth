@@ -301,3 +301,88 @@ func TestUUID_Replace16BitComponent(t *testing.T) {
 		})
 	}
 }
+
+func TestUUIDShortForms(t *testing.T) {
+	tests := []struct {
+		name   string
+		uuid   UUID
+		is16   bool
+		is32   bool
+		get16  uint16
+		get32  uint32
+		string string
+	}{
+		{
+			name:   "16-bit",
+			uuid:   New16BitUUID(0x180D),
+			is16:   true,
+			is32:   true,
+			get16:  0x180D,
+			get32:  0x180D,
+			string: "0000180d-0000-1000-8000-00805f9b34fb",
+		},
+		{
+			name:   "32-bit",
+			uuid:   New32BitUUID(0x12345678),
+			is16:   false,
+			is32:   true,
+			get16:  0x5678,
+			get32:  0x12345678,
+			string: "12345678-0000-1000-8000-00805f9b34fb",
+		},
+		{
+			name:   "32-bit with small value",
+			uuid:   New32BitUUID(0xFFFF),
+			is16:   true,
+			is32:   true,
+			get16:  0xFFFF,
+			get32:  0xFFFF,
+			string: "0000ffff-0000-1000-8000-00805f9b34fb",
+		},
+		{
+			name:   "128-bit",
+			uuid:   NewUUID([16]byte{0x6e, 0x40, 0x00, 0x01, 0xb5, 0xa3, 0xf3, 0x93, 0xe0, 0xa9, 0xe5, 0x0e, 0x24, 0xdc, 0xca, 0x9e}),
+			is16:   false,
+			is32:   false,
+			get16:  0x0001,
+			get32:  0x6e400001,
+			string: "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.uuid.Is16Bit(); got != tt.is16 {
+				t.Errorf("Is16Bit() = %v, want %v", got, tt.is16)
+			}
+			if got := tt.uuid.Is32Bit(); got != tt.is32 {
+				t.Errorf("Is32Bit() = %v, want %v", got, tt.is32)
+			}
+			if got := tt.uuid.Get16Bit(); got != tt.get16 {
+				t.Errorf("Get16Bit() = %#x, want %#x", got, tt.get16)
+			}
+			if got := tt.uuid.Get32Bit(); got != tt.get32 {
+				t.Errorf("Get32Bit() = %#x, want %#x", got, tt.get32)
+			}
+			checkUUID(t, tt.uuid, tt.string)
+		})
+	}
+}
+
+func TestUUIDFromBytes(t *testing.T) {
+	tests := []UUID{
+		New16BitUUID(0x2A37),
+		New32BitUUID(0xDEADBEEF),
+		NewUUID([16]byte{0x6e, 0x40, 0x00, 0x01, 0xb5, 0xa3, 0xf3, 0x93, 0xe0, 0xa9, 0xe5, 0x0e, 0x24, 0xdc, 0xca, 0x9e}),
+		{},
+	}
+	for _, want := range tests {
+		if got := UUIDFromBytes(want.BytesLittleEndian()); got != want {
+			t.Errorf("UUIDFromBytes(%v.BytesLittleEndian()) = %v", want, got)
+		}
+	}
+
+	b := [16]byte{0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x0d, 0x18, 0x00, 0x00}
+	if got := UUIDFromBytes(b); got != New16BitUUID(0x180D) {
+		t.Errorf("UUIDFromBytes(%x) = %v, want %v", b, got, New16BitUUID(0x180D))
+	}
+}

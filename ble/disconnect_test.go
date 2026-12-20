@@ -17,3 +17,20 @@ func TestDisconnectReasonError(t *testing.T) {
 		}
 	}
 }
+
+func TestDisconnectReasonCode(t *testing.T) {
+	tests := []struct {
+		reason DisconnectReason
+		want   uint8
+	}{
+		{DisconnectAuthenticationFailure, 0x05},
+		{DisconnectTimeout, 0x08},
+		{DisconnectRemoteUser, 0x13},
+		{DisconnectFailedToEstablish, 0x3E},
+	}
+	for _, tt := range tests {
+		if got := tt.reason.Code(); got != tt.want {
+			t.Errorf("DisconnectReason.Code() = %#x, want %#x", got, tt.want)
+		}
+	}
+}
