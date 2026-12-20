@@ -68,6 +68,39 @@ func TestShutFrees(t *testing.T) {
 	}
 }
 
+// With all slots in use, a packet on a lossy channel is dropped and counted,
+// a packet on another channel gets its own buffer at any size, and a freed
+// slot is used again.
+func TestNoSlotDropsLossy(t *testing.T) {
+	media := &Channel{}
+	media.SetLossy(true)
+	l := &Link{rx: make(chan pkt, 4), ring: newRing(1, 4+300),
+		chans: map[uint16]*Channel{0x41: media}}
+	med := make([]byte, 200) // to the media channel
+	med[2] = 0x41
+	sig := make([]byte, 1000) // to CID 1, signalling: bigger than a slot
+	sig[2] = 1
+	l.data(med) // takes the one slot
+	l.data(sig) // not lossy: a buffer of its own
+	if len(l.rx) != 2 || l.NoSlot != 0 || l.Dropped != 0 {
+		t.Fatalf("queued %d, no slot %d, dropped %d", len(l.rx), l.NoSlot, l.Dropped)
+	}
+	l.data(med) // lossy, no slot free: dropped
+	if len(l.rx) != 2 || l.NoSlot != 1 {
+		t.Fatalf("queued %d, no slot %d", len(l.rx), l.NoSlot)
+	}
+	first := <-l.rx
+	if len(first.b) != 200 {
+		t.Fatalf("first packet %d bytes, want the media packet", len(first.b))
+	}
+	first.put() // the reader is done with it: its slot is free again
+	l.data(med)
+	if len(l.rx) != 2 || l.NoSlot != 1 || len(l.ring.free) != 0 {
+		t.Fatalf("with a slot free: queued %d, no slot %d, %d slots free",
+			len(l.rx), l.NoSlot, len(l.ring.free))
+	}
+}
+
 // takeAny takes pdu as Link.data does for a channel that isn't lossy.
 func takeAny(r *rxRing, pdu []byte) pkt {
 	p, ok := r.take(pdu)
