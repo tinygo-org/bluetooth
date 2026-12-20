@@ -1255,6 +1255,10 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 
 		c := a.findCharacteristic(attr.parent)
 		if c != nil && c.handler.WriteCCCD != nil {
+			// The CCCD value is 2 bytes. See Core v5.4 Vol 3 Part G section 3.3.3.3.
+			if len(data) != 2 {
+				return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttInvalidLength)
+			}
 			if err := c.handler.WriteCCCD(binary.LittleEndian.Uint16(data)); err != nil {
 				return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttWriteNotPermitted)
 			}
