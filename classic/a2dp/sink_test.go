@@ -11,6 +11,7 @@ import (
 	"tinygo.org/x/bluetooth/classic/a2dp"
 	"tinygo.org/x/bluetooth/classic/avdtp"
 	"tinygo.org/x/bluetooth/classic/internal/simhost"
+	"tinygo.org/x/bluetooth/classic/sdp"
 	"tinygo.org/x/bluetooth/classic/sim"
 )
 
@@ -301,4 +302,60 @@ func TestBothStartAtOnce(t *testing.T) {
 	if streams != 11 {
 		t.Fatalf("OnStream ran %d times for 11 starts", streams)
 	}
+}
+
+// A phone finds a remote control target with a volume (category 2, AVRCP
+// 1.4 or later), sets the sink's volume, and hears when the sink changes it.
+func TestSinkVolume(t *testing.T) {
+	sink, phone, _ := sinkSetup(t, func() bool { return true })
+	set := make(chan byte, 8)
+	sink.OnVolume = func(v byte) { set <- v }
+	told := make(chan byte, 8)
+	phone.OnVolume = func(_ *avdtp.Stream, v byte) { told <- v }
+	st, err := phone.Connect(picoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := sdp.Find(st.Link(), sdp.UUIDRemoteTG)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("remote control target records: %d, %v", len(recs), err)
+	}
+	if f := recs[0].Features(); f&sdp.AVRCPMonitor == 0 {
+		t.Errorf("target features %#x: no category 2", f)
+	}
+	if v := recs[0].Profile(sdp.UUIDRemote); v < 0x0104 {
+		t.Errorf("AVRCP version %#x: absolute volume needs 1.4", v)
+	}
+	wait := func(what string, ch <-chan byte, want byte) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case v := <-ch:
+				if v == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("%s: %d never came", what, want)
+			}
+		}
+	}
+	wait("the sink's volume at connect", told, 64)
+	rs := sink.RC.Session(sink.Mux.Link(sink.Host.Conn(phoneAddr)))
+	if rs == nil || rs.SetsVolume() {
+		t.Fatalf("session %v sets the volume before the phone did", rs)
+	}
+	for _, v := range []byte{40, 127, 0} {
+		if got, err := phone.SetVolume(st, v); err != nil || got != v {
+			t.Fatalf("phone set %d: took %d, %v", v, got, err)
+		}
+		wait("the phone's volume", set, v)
+	}
+	if !rs.SetsVolume() {
+		t.Error("the phone set the volume, the session does not say so")
+	}
+	sink.RC.SetVolume(88)
+	wait("the sink's change", told, 88)
+	sink.RC.SetVolume(20) // the phone registered again after the last change
+	wait("the sink's next change", told, 20)
 }
