@@ -334,6 +334,40 @@ func TestATTServerWriteCCCD(t *testing.T) {
 	}
 }
 
+func TestATTServerWriteCCCDBadLength(t *testing.T) {
+	for _, value := range [][]byte{nil, {0x01}, {0x01, 0x00, 0x00}} {
+		s, f := newTestATT(t)
+
+		svc := s.ATT.AddLocalAttribute(AttributeTypeService, 0,
+			UUIDPrimaryService.UUID(), 0, nil)
+		chr := s.ATT.AddLocalAttribute(AttributeTypeCharacteristic, svc,
+			UUIDCharacteristic.UUID(), 0, nil)
+		val := s.ATT.AddLocalAttribute(AttributeTypeCharacteristicValue, chr,
+			ble.New16BitUUID(0x2a19), 0, nil)
+		cccd := s.ATT.AddLocalAttribute(AttributeTypeDescriptor, chr,
+			UUIDClientCharacteristicConfig.UUID(), 0, []byte{0, 0})
+
+		called := false
+		s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
+			CharacteristicHandler{
+				WriteCCCD: func(v uint16) error { called = true; return nil },
+			})
+
+		pdu := append([]byte{OpWriteReq, byte(cccd), byte(cccd >> 8)}, value...)
+		if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
+			t.Fatalf("handleData: %v", err)
+		}
+		if called {
+			t.Errorf("value % x: WriteCCCD called", value)
+		}
+		resp := sentPDU(t, f, 0)
+		want := []byte{OpError, OpWriteReq, byte(cccd), byte(cccd >> 8), byte(ble.ErrAttInvalidLength)}
+		if !bytes.Equal(resp, want) {
+			t.Errorf("value % x: response = % x; want % x", value, resp, want)
+		}
+	}
+}
+
 func TestATTServerNoHandlerIsAnError(t *testing.T) {
 	s, f := newTestATT(t)
 
