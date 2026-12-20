@@ -9,6 +9,7 @@ const (
 	policy    = hci.OGFLinkPolicy << hci.OGFCommandPos
 	hostCtl   = hci.OGFHostCtl << hci.OGFCommandPos
 	infoParam = hci.OGFInfoParam << hci.OGFCommandPos
+	statParam = hci.OGFStatusParam << hci.OGFCommandPos
 
 	opInquiry                  = linkCtl | hci.OCFInquiry
 	opInquiryCancel            = linkCtl | hci.OCFInquiryCancel
@@ -27,6 +28,10 @@ const (
 	opUserConfirmationReply    = linkCtl | hci.OCFUserConfirmReply
 	opUserConfirmationNeg      = linkCtl | hci.OCFUserConfirmNegativeReply
 	opIOCapabilityNegReply     = linkCtl | hci.OCFIOCapabilityNegativeReply
+	opSniffMode                = policy | hci.OCFSniffMode
+	opExitSniffMode            = policy | hci.OCFExitSniffMode
+	opSwitchRole               = policy | hci.OCFSwitchRole
+	opWriteLinkPolicy          = policy | hci.OCFWriteLinkPolicy
 	opWriteDefaultLinkPolicy   = policy | hci.OCFWriteDefaultLinkPolicy
 	opSetEventMask             = hostCtl | hci.OCFSetEventMask
 	opReset                    = hostCtl | hci.OCFReset
@@ -41,7 +46,9 @@ const (
 	opWriteInquiryMode         = hostCtl | hci.OCFWriteInquiryMode
 	opWriteExtendedInquiry     = hostCtl | hci.OCFWriteExtendedInquiryResponse
 	opWriteSimplePairingMode   = hostCtl | hci.OCFWriteSimplePairingMode
+	opSetAFHClassification     = hostCtl | hci.OCFSetAFHChannelClassification
 	opReadLocalVersion         = infoParam | hci.OCFReadLocalVersion
 	opReadBufferSize           = infoParam | hci.OCFReadBufferSize
 	opReadBDAddr               = infoParam | hci.OCFReadBDAddr
+	opReadRSSI                 = statParam | hci.OCFReadRSSI
 )

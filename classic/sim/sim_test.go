@@ -155,3 +155,79 @@ func TestHCIOnTheSimulator(t *testing.T) {
 		t.Fatal("a BR/EDR link reached the LE queue")
 	}
 }
+
+func TestLinkPolicyCommands(t *testing.T) {
+	air := NewAir()
+	ca, cb := air.Controller(addrA), air.Controller(addrB)
+	ca.RSSI = -7
+	a, b := newHost(t, ca), newHost(t, cb)
+	for _, x := range []*host{a, b} {
+		if err := x.h.Reset(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.h.SendCommandWithParams(opWriteScanEnable, []byte{0x02}); err != nil {
+		t.Fatal(err)
+	}
+	p := make([]byte, 13)
+	copy(p, addrB[:])
+	if err := a.h.SendCommandWithParams(opCreateConnection, p); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "connection", func() bool {
+		return a.event(hci.EventConnComplete) != nil && b.event(hci.EventConnComplete) != nil
+	})
+	h := a.event(hci.EventConnComplete)[1:3]
+	cmd := func(op uint16, p ...byte) (byte, []byte) {
+		t.Helper()
+		resp := make([]byte, 16)
+		st, n, err := a.h.Command(op, p, resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, resp[:n]
+	}
+
+	if st, r := cmd(opReadRSSI, h...); st != 0 || len(r) != 3 || int8(r[2]) != -7 {
+		t.Fatalf("Read RSSI = %#x % x", st, r)
+	}
+	if st, _ := cmd(opReadRSSI, 0x7F, 0x0F); st != 0x02 {
+		t.Fatalf("Read RSSI of no link = %#x", st)
+	}
+	if st, r := cmd(opWriteLinkPolicy, h[0], h[1], 0x05, 0); st != 0 || !bytes.Equal(r, h) {
+		t.Fatalf("Write Link Policy = %#x % x", st, r)
+	}
+	if st, _ := cmd(opSetAFHClassification, make([]byte, 10)...); st != 0 {
+		t.Fatalf("Set AFH = %#x", st)
+	}
+
+	if st, _ := cmd(opSniffMode, h[0], h[1], 0x20, 0, 0x10, 0, 1, 0, 0, 0); st != 0 {
+		t.Fatalf("Sniff Mode = %#x", st)
+	}
+	waitFor(t, "sniff", func() bool {
+		ea, eb := a.event(hci.EventModeChange), b.event(hci.EventModeChange)
+		return len(ea) == 6 && ea[3] == 0x02 && ea[4] == 0x20 && len(eb) == 6 && eb[3] == 0x02
+	})
+	if st, _ := cmd(opExitSniffMode, h...); st != 0 {
+		t.Fatalf("Exit Sniff Mode = %#x", st)
+	}
+	waitFor(t, "active", func() bool {
+		ea, eb := a.event(hci.EventModeChange), b.event(hci.EventModeChange)
+		return ea[3] == 0x00 && eb[3] == 0x00
+	})
+	if st, _ := cmd(opSniffMode, 0x7F, 0x0F, 0x20, 0, 0x10, 0, 1, 0, 0, 0); st != 0x02 {
+		t.Fatalf("Sniff Mode of no link = %#x", st)
+	}
+
+	if st, _ := cmd(opSwitchRole, append(append([]byte(nil), addrB[:]...), 0x01)...); st != 0 {
+		t.Fatalf("Switch Role = %#x", st)
+	}
+	waitFor(t, "role change", func() bool {
+		ea, eb := a.event(hci.EventRoleChange), b.event(hci.EventRoleChange)
+		return len(ea) == 8 && ea[7] == 0x01 && classic.Addr(ea[1:7]) == addrB &&
+			len(eb) == 8 && eb[7] == 0x00 && classic.Addr(eb[1:7]) == addrA
+	})
+	if st, _ := cmd(opSwitchRole, 9, 9, 9, 9, 9, 9, 0); st != 0x02 {
+		t.Fatalf("Switch Role to no link = %#x", st)
+	}
+}

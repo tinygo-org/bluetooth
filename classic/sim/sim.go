@@ -52,6 +52,8 @@ type Controller struct {
 	ACLMax, ACLPackets int
 	// Legacy makes it pair with a PIN instead of simple pairing.
 	Legacy bool
+	// RSSI is what Read RSSI returns for every link.
+	RSSI int8
 
 	toHost chan []byte
 	rx     []byte // a packet from toHost, not yet taken by the host
@@ -286,8 +288,55 @@ func (c *Controller) command(op uint16, p []byte) {
 		c.complete(op, 0)
 	case opSetEventMask, opWriteSimplePairingMode, opWriteInquiryMode,
 		opWriteInquiryScanActivity, opWriteInquiryScanType,
-		opWriteExtendedInquiry, opWriteDefaultLinkPolicy, opWritePageTimeout:
+		opWriteExtendedInquiry, opWriteDefaultLinkPolicy, opWritePageTimeout,
+		opSetAFHClassification:
 		c.complete(op, 0)
+	case opWriteLinkPolicy, opReadRSSI:
+		if len(p) < 2 {
+			c.complete(op, 0x12)
+			return
+		}
+		st := byte(0)
+		if c.linkOf(p) == nil {
+			st = 0x02
+		}
+		if op == opReadRSSI {
+			c.complete(op, st, p[0], p[1], byte(c.RSSI))
+			return
+		}
+		c.complete(op, st, p[0], p[1])
+	case opSniffMode, opExitSniffMode:
+		l := c.linkOf(p)
+		if l == nil {
+			c.status(op, 0x02)
+			return
+		}
+		c.status(op, 0)
+		// Mode Change goes to both hosts. See Core v5.4 Vol 4 Part E section 7.7.20.
+		mode, interval := byte(0x00), []byte{0, 0}
+		if op == opSniffMode && len(p) >= 4 {
+			mode, interval = 0x02, p[2:4]
+		}
+		go func() {
+			pl := l.peerLink
+			l.peer.event(hci.EventModeChange, 0, byte(pl.handle), byte(pl.handle>>8), mode, interval[0], interval[1])
+			c.event(hci.EventModeChange, 0, byte(l.handle), byte(l.handle>>8), mode, interval[0], interval[1])
+		}()
+	case opSwitchRole:
+		var a classic.Addr
+		copy(a[:], p)
+		l := c.linkTo(a)
+		if l == nil || len(p) < 7 {
+			c.status(op, 0x02)
+			return
+		}
+		c.status(op, 0)
+		// Role Change goes to both hosts. See Core v5.4 Vol 4 Part E section 7.7.18.
+		role := p[6] & 1
+		go func() {
+			l.peer.event(hci.EventRoleChange, append(append([]byte{0}, c.addr[:]...), 1-role)...)
+			c.event(hci.EventRoleChange, append(append([]byte{0}, a[:]...), role)...)
+		}()
 	case opHostBufferSize:
 		if len(p) >= 2 {
 			c.mu.Lock()
