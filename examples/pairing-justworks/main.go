@@ -1,5 +1,6 @@
 // Example that demonstrates BLE Just Works pairing in the peripheral role,
-// currently supported on Nordic SoftDevices only.
+// supported on Nordic SoftDevices and on HCI boards (NINA-FW, CYW43439,
+// espradio).
 //
 // Just Works encrypts the link with no user interaction, but gives no
 // protection against a man-in-the-middle: any nearby device can pair.
@@ -15,8 +16,10 @@
 // pairing, encryption and notifications all be verified from the OS's own
 // Bluetooth settings on most platforms, no extra app required.
 //
-// The bond survives a reset of this device: the central can reconnect and
-// re-encrypt the link without pairing again. If pairing ever gets into a bad
+// On Nordic SoftDevices the bond survives a reset of this device: the central
+// can reconnect and re-encrypt the link without pairing again. HCI boards keep
+// the bond in RAM only, so after a reset delete the device from the central's
+// Bluetooth settings and pair again. If pairing ever gets into a bad
 // state (for example the central was deleted from its own Bluetooth
 // settings but this device still thinks it is bonded), delete the device
 // from the central's Bluetooth settings and send 'r' on this device's serial
