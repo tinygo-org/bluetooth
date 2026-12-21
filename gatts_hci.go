@@ -85,6 +85,7 @@ func (a *Adapter) AddService(service *Service) error {
 		}
 
 		a.att.AddLocalCharacteristic(charHandle, uint8(service.Characteristics[i].Flags), valueHandle, service.Characteristics[i].UUID, newCharHandler(service.Characteristics[i].Handle))
+		a.att.SetSecurity(valueHandle, service.Characteristics[i].ReadSecurity.hciLevel(), service.Characteristics[i].WriteSecurity.hciLevel())
 	}
 
 	if debug {
@@ -94,6 +95,19 @@ func (a *Adapter) AddService(service *Service) error {
 	a.att.AddLocalService(serviceHandle, endHandle, service.UUID)
 
 	return nil
+}
+
+// hciLevel returns the hci security level. HCI pairing is Just Works only, so
+// a level above SecurityEncrypted always fails.
+func (l SecurityLevel) hciLevel() uint8 {
+	switch l {
+	case SecurityOpen:
+		return hci.SecurityOpen
+	case SecurityEncrypted:
+		return hci.SecurityEncrypted
+	}
+
+	return hci.SecurityAuthenticated
 }
 
 // RemoveService removes a previously added service.

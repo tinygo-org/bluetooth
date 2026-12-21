@@ -24,8 +24,9 @@ type CharacteristicConfig struct {
 
 	// ReadSecurity and WriteSecurity set the security level needed to read
 	// and write the characteristic value. The zero value (SecurityOpen)
-	// requires no pairing. They are currently only supported on Nordic
-	// SoftDevices; other backends ignore them.
+	// requires no pairing. They are supported on Nordic SoftDevices and HCI
+	// boards; other backends ignore them. HCI boards pair with Just Works
+	// only, so a level above SecurityEncrypted always fails there.
 	ReadSecurity  SecurityLevel
 	WriteSecurity SecurityLevel
 

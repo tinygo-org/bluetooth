@@ -269,6 +269,27 @@ func (h *HCI) Encrypted(handle uint16) bool {
 	return c != nil && c.encrypted
 }
 
+// bonded reports whether the peer of an LE link has the bond. The caller is
+// the poller.
+func (h *HCI) bonded(handle uint16) bool {
+	if h.smp == nil {
+		return false
+	}
+	b := h.smp.bond()
+
+	return b != nil && h.isPeer(handle, b)
+}
+
+// isPeer reports whether the peer of an LE link is the bonded one.
+func (h *HCI) isPeer(handle uint16, b *Bond) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.findConn(handle)
+
+	return c != nil && c.peer == b.Address && c.peerType&1 == b.AddressType&1
+}
+
 // NextSecurityEvent takes the oldest queued security event. It returns nil
 // when the queue is empty.
 func (h *HCI) NextSecurityEvent() *SecurityEvent {
@@ -802,15 +823,8 @@ func (s *smp) ltkRequest(handle uint16, rnd []byte, ediv uint16) error {
 		return s.h.ltkReply(handle, &s.ltk)
 	}
 
-	if s.hasBond && ediv == s.bnd.EDIV && r == s.bnd.Rand {
-		s.h.mu.Lock()
-		c := s.h.findConn(handle)
-		match := c != nil && c.peer == s.bnd.Address && c.peerType&1 == s.bnd.AddressType&1
-		s.h.mu.Unlock()
-
-		if match {
-			return s.h.ltkReply(handle, &s.bnd.LTK)
-		}
+	if s.hasBond && ediv == s.bnd.EDIV && r == s.bnd.Rand && s.h.isPeer(handle, &s.bnd) {
+		return s.h.ltkReply(handle, &s.bnd.LTK)
 	}
 
 	return s.h.ltkNegativeReply(handle)

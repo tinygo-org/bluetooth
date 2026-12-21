@@ -252,7 +252,24 @@ type attribute struct {
 	uuid        ble.UUID
 	permissions uint8
 	value       []byte
+
+	// The link security needed to read and write the value.
+	readSecurity  uint8
+	writeSecurity uint8
 }
+
+// The link security levels of a local attribute.
+const (
+	// SecurityOpen needs no encryption.
+	SecurityOpen = iota
+
+	// SecurityEncrypted needs an encrypted link.
+	SecurityEncrypted
+
+	// SecurityAuthenticated needs a link encrypted with an authenticated key.
+	// Just Works pairing does not make one, so this level always fails.
+	SecurityAuthenticated
+)
 
 func (a *attribute) marshal(p []byte) (int, error) {
 	binary.LittleEndian.PutUint16(p[0:], a.handle)
@@ -908,7 +925,7 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 		}
 
 		attrHandle := binary.LittleEndian.Uint16(buf[1:])
-		a.handleWriteCmd(attrHandle, buf[3:])
+		a.handleWriteCmd(handle, attrHandle, buf[3:])
 
 	case OpWriteResponse:
 		if debug {
@@ -1227,6 +1244,9 @@ func (a *ATT) handleRead(handle uint16, opcode uint8, attrHandle uint16, offset 
 		if c == nil || c.handler.ReadValue == nil {
 			break
 		}
+		if code := a.securityError(handle, attr.readSecurity); code != 0 {
+			return a.sendError(handle, opcode, attrHandle, code)
+		}
 
 		v, err := c.handler.ReadValue()
 		if err != nil {
@@ -1283,6 +1303,9 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 
 		c := a.findCharacteristic(attr.parent)
 		if c != nil && c.handler.WriteValue != nil {
+			if code := a.securityError(handle, attr.writeSecurity); code != 0 {
+				return a.sendError(handle, OpWriteReq, attrHandle, code)
+			}
 			if _, err := c.handler.WriteValue(data); err != nil {
 				return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttWriteNotPermitted)
 			}
@@ -1323,9 +1346,12 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 
 // handleWriteCmd stores a value from a Write Command. It has no response,
 // not even an error. See Core v5.4 Vol 3 Part F section 3.4.5.3.
-func (a *ATT) handleWriteCmd(attrHandle uint16, data []byte) {
+func (a *ATT) handleWriteCmd(handle, attrHandle uint16, data []byte) {
 	attr := a.findAttribute(attrHandle)
 	if attr == nil || attr.typ != AttributeTypeCharacteristicValue {
+		return
+	}
+	if a.securityError(handle, attr.writeSecurity) != 0 {
 		return
 	}
 
@@ -1451,6 +1477,33 @@ func (a *ATT) AddLocalAttribute(typ AttributeType, parent uint16, uuid ble.UUID,
 	a.lastHandle++
 
 	return handle
+}
+
+// SetSecurity sets the link security needed to read and write a local
+// attribute, as one of SecurityOpen, SecurityEncrypted and
+// SecurityAuthenticated.
+func (a *ATT) SetSecurity(hdl uint16, read, write uint8) {
+	if attr := a.findAttribute(hdl); attr != nil {
+		attr.readSecurity, attr.writeSecurity = read, write
+	}
+}
+
+// securityError returns the error for an access that needs more link
+// security, or zero. Without encryption the error tells the client to pair,
+// or to encrypt with its bond. See Core v5.4 Vol 3 Part C section 10.3.1.
+func (a *ATT) securityError(handle uint16, level uint8) ble.AttributeProtocolError {
+	switch {
+	case level == SecurityOpen:
+		return 0
+	case level >= SecurityAuthenticated:
+		return ble.ErrAttInsufficientAuthentication
+	case a.hci.Encrypted(handle):
+		return 0
+	case a.hci.bonded(handle):
+		return ble.ErrAttInsufficientEncryption
+	}
+
+	return ble.ErrAttInsufficientAuthentication
 }
 
 func (a *ATT) AddLocalService(start, end uint16, uuid ble.UUID) {
