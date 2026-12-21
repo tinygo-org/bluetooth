@@ -76,7 +76,10 @@ const (
 	dhKeyReady
 )
 
-var errPairingDisabled = errors.New("bluetooth: pairing is not enabled")
+var (
+	errPairingDisabled = errors.New("bluetooth: pairing is not enabled")
+	errNoRandom        = errors.New("bluetooth: no random bytes")
+)
 
 // Bond is the key of one bonded peer. LTK and Rand are in the order of the
 // HCI commands and SMP PDUs, least significant octet first.
@@ -134,7 +137,18 @@ func (h *HCI) EnablePairing(lesc, bonding bool) error {
 		}
 	}
 
-	return h.enablePairing(lesc, bonding, rand.Reader)
+	rnd := rand.Reader
+	if rnd == nil {
+		// TinyGo has no crypto/rand Reader on some chips, such as the
+		// rp2040, so take random bytes from the controller.
+		p := &randPool{h: h}
+		if err := p.fill(); err != nil {
+			return err
+		}
+		rnd = p
+	}
+
+	return h.enablePairing(lesc, bonding, rnd)
 }
 
 func (h *HCI) enablePairing(lesc, bonding bool, rnd io.Reader) error {
@@ -614,6 +628,12 @@ func (s *smp) pairingRandom(v []byte) error {
 func (s *smp) process() error {
 	h := s.h
 
+	if p, ok := s.rand.(*randPool); ok {
+		if err := p.fill(); err != nil {
+			return err
+		}
+	}
+
 	h.pollMu.Lock()
 	if s.phase != smpIdle && time.Since(s.last) > smpTimeout {
 		// No SMP PDU may follow a timeout. See Core v5.4 Vol 3 Part H
@@ -815,4 +835,53 @@ func swap(dst, src []byte) {
 	for i := range n {
 		dst[i] = src[n-1-i]
 	}
+}
+
+// randPool keeps random bytes from HCI LE Rand. A packet handler cannot wait
+// for a command, so fill tops up the pool outside Poll. See Core v5.4 Vol 4
+// Part E section 7.8.23.
+type randPool struct {
+	h   *HCI
+	buf [64]byte
+	n   int
+}
+
+// fill tops up the pool. It must not run in a packet handler.
+func (p *randPool) fill() error {
+	for {
+		p.h.pollMu.Lock()
+		full := p.n > len(p.buf)-8
+		p.h.pollMu.Unlock()
+		if full {
+			return nil
+		}
+
+		var r [8]byte
+		status, n, err := p.h.sendCommand(OGFLECtrl<<OGFCommandPos|leCommandRandom, nil, r[:])
+		if err != nil {
+			return err
+		}
+		if status != 0 || n != len(r) {
+			return ErrCommandFailed
+		}
+
+		p.h.pollMu.Lock()
+		p.n += copy(p.buf[p.n:], r[:])
+		p.h.pollMu.Unlock()
+		clear(r[:])
+	}
+}
+
+// Read takes bytes from the pool. The caller holds pollMu, or is the only
+// user of the pool.
+func (p *randPool) Read(b []byte) (int, error) {
+	if len(b) > p.n {
+		return 0, errNoRandom
+	}
+
+	p.n -= len(b)
+	copy(b, p.buf[p.n:p.n+len(b)])
+	clear(p.buf[p.n : p.n+len(b)])
+
+	return len(b), nil
 }
