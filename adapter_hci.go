@@ -22,6 +22,8 @@ type hciAdapter struct {
 
 	connectHandler func(device Device, state ConnectionState)
 
+	pairingCompleteHandler func(device Device, err error)
+
 	// devicesMu guards connectedDevices. Take it after connectMu, never
 	// before.
 	devicesMu            sync.Mutex
@@ -50,9 +52,12 @@ type connectAttempt struct {
 	device  Device
 }
 
+// connCallback is a connection change, or with pairing set a pairing result.
 type connCallback struct {
-	device Device
-	state  ConnectionState
+	device  Device
+	state   ConnectionState
+	pairing bool
+	err     error
 }
 
 // connCallbackQueueLen is the number of connection callbacks that can wait.
@@ -110,6 +115,7 @@ func (a *Adapter) eventLoop() {
 		}
 
 		a.handleConnectionEvents()
+		a.handleSecurityEvents()
 
 		time.Sleep(eventLoopDelay)
 	}
@@ -120,7 +126,11 @@ const eventLoopDelay = time.Millisecond
 
 func (a *Adapter) callbackLoop() {
 	for c := range a.connCallbacks {
-		if h := a.connectHandler; h != nil {
+		if c.pairing {
+			if h := a.pairingCompleteHandler; h != nil {
+				h(c.device, c.err)
+			}
+		} else if h := a.connectHandler; h != nil {
 			h(c.device, c.state)
 		}
 	}
@@ -129,10 +139,22 @@ func (a *Adapter) callbackLoop() {
 // queueCallback never blocks. It drops the callback when the queue is full.
 func (a *Adapter) queueCallback(d Device, state ConnectionState) {
 	select {
-	case a.connCallbacks <- connCallback{d, state}:
+	case a.connCallbacks <- connCallback{device: d, state: state}:
 	default:
 		if debug {
 			println("connection callback queue full, dropping", d.handle)
+		}
+	}
+}
+
+// queuePairingCallback never blocks. It drops the callback when the queue is
+// full.
+func (a *Adapter) queuePairingCallback(d Device, err error) {
+	select {
+	case a.connCallbacks <- connCallback{device: d, pairing: true, err: err}:
+	default:
+		if debug {
+			println("connection callback queue full, dropping pairing result", d.handle)
 		}
 	}
 }

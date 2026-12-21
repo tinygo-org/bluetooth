@@ -124,6 +124,13 @@ func must(action string, err error) {
 | Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
 | Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
 
+### Pairing
+
+On Nordic SoftDevices and HCI boards, `Adapter.EnablePairing` lets a central pair with the peripheral. See `examples/pairing-justworks`.
+
+- Nordic SoftDevices support Just Works, passkey and numeric comparison. The bond is kept in flash.
+- HCI boards (NINA-FW, CYW43439, espradio) support Just Works only, with LE Secure Connections or legacy pairing. The adapter keeps one bond in RAM, so a central must pair again after a reset.
+
 ## Bluetooth Classic
 
 The packages in `classic/` add Bluetooth Classic (BR/EDR). The stack is a port of [tinygo-bluetooth-classic](https://github.com/wieoapps/tinygo-bluetooth-classic) by Wieo AB, under the BSD 3-Clause license in [classic/LICENSE](./classic/LICENSE).
