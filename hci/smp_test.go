@@ -589,3 +589,34 @@ func TestLTKRequestWithoutPairing(t *testing.T) {
 	}
 	c.expectNegativeReply(cmds[0])
 }
+
+func TestSMPRandPool(t *testing.T) {
+	op := uint16(OGFLECtrl<<OGFCommandPos | leCommandRandom)
+	f := &fakeTransport{}
+	for i := range 8 {
+		f.replies = append(f.replies, commandComplete(op, 0, byte(i), 1, 2, 3, 4, 5, 6, 7))
+	}
+	s := newTestStack(f)
+	p := &randPool{h: s.HCI}
+
+	if err := p.fill(); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	if p.n != len(p.buf) || len(f.tx) != 8 {
+		t.Fatalf("pool has %d bytes after %d commands; want 64 after 8", p.n, len(f.tx))
+	}
+
+	var b [8]byte
+	if _, err := io.ReadFull(p, b[:]); err != nil || b != [8]byte{7, 1, 2, 3, 4, 5, 6, 7} {
+		t.Fatalf("Read = %v, %v", b, err)
+	}
+	var big [57]byte
+	if _, err := p.Read(big[:]); err != errNoRandom {
+		t.Errorf("Read past the pool = %v; want errNoRandom", err)
+	}
+
+	f.replies = append(f.replies, commandComplete(op, 0x01))
+	if err := p.fill(); err != ErrCommandFailed {
+		t.Errorf("fill with a failed command = %v; want ErrCommandFailed", err)
+	}
+}
