@@ -78,14 +78,15 @@ const (
 	PacketEvent           = 0x04
 	PacketSecurity        = 0x06
 
-	EventDisconnComplete  = 0x05
-	EventEncryptionChange = 0x08
-	EventCmdComplete      = 0x0e
-	EventCmdStatus        = 0x0f
-	EventHardwareError    = 0x10
-	EventNumCompPkts      = 0x13
-	EventReturnLinkKeys   = 0x15
-	EventLEMeta           = 0x3e
+	EventDisconnComplete    = 0x05
+	EventEncryptionChange   = 0x08
+	EventCmdComplete        = 0x0e
+	EventCmdStatus          = 0x0f
+	EventHardwareError      = 0x10
+	EventNumCompPkts        = 0x13
+	EventReturnLinkKeys     = 0x15
+	EventKeyRefreshComplete = 0x30
+	EventLEMeta             = 0x3e
 
 	ReasonRemoteUserTerminated = 0x13
 	ReasonLowResources         = 0x14
@@ -199,6 +200,10 @@ type aclConn struct {
 	pending    uint16
 	dataLength DataLength
 	bredr      bool
+	role       uint8
+	peerType   uint8
+	peer       [6]byte
+	encrypted  bool
 	rxLen      int
 	rx         [4 + MaxRxPayload]byte
 }
@@ -250,6 +255,13 @@ type HCI struct {
 	advReports    [advQueueLen]AdvertisementReport
 	advHead       int
 	advLen        int
+	secEvents     [securityEventQueueLen]SecurityEvent
+	secEventHead  int
+	secEventLen   int
+
+	// smp is the pairing responder that EnablePairing sets. The poller
+	// holds pollMu while it uses it.
+	smp smpHandler
 
 	eventHandler   func(event uint8, params []byte) (bool, error)
 	leEventHandler func(subevent uint8, params []byte) (bool, error)
@@ -741,6 +753,7 @@ func (h *HCI) addConnType(handle uint16, bredr bool) bool {
 	c.handle = handle
 	c.pending = 0
 	c.bredr = bredr
+	c.encrypted = false
 	c.dataLength = DataLength{
 		MaxTxOctets: minDataLengthOctets,
 		MaxTxTime:   minDataLengthTime,
@@ -774,6 +787,16 @@ func (h *HCI) removeConn(handle uint16) {
 	h.conns[h.numConns].pending = 0
 	h.conns[h.numConns].bredr = false
 	h.conns[h.numConns].rxLen = 0
+}
+
+// setPeer keeps the role and peer address of an LE connection.
+func (h *HCI) setPeer(handle uint16, role, addrType uint8, addr [6]byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if c := h.findConn(handle); c != nil {
+		c.role, c.peerType, c.peer = role, addrType, addr
+	}
 }
 
 // isBREDR reports whether a handle is a tracked BR/EDR connection. The caller
@@ -1491,6 +1514,9 @@ func (h *HCI) handleEventData(buf []byte) error {
 		h.removeConn(handle)
 		h.att.removeConnection(handle)
 		h.l2cap.removeConnection(handle)
+		if h.smp != nil {
+			h.smp.disconnected(handle)
+		}
 
 		ev := ConnectionEvent{Disconnected: true}
 		ev.Handle = handle
@@ -1508,9 +1534,29 @@ func (h *HCI) handleEventData(buf []byte) error {
 			println("EventEncryptionChange")
 		}
 
-		if len(buf) >= 5 && h.isBREDR(binary.LittleEndian.Uint16(buf[3:])&0x0fff) {
+		// The status, handle and encryption enabled. See Core v5.4 Vol 4
+		// Part E section 7.7.8.
+		if len(buf) < 6 {
+			return ErrInvalidPacket
+		}
+		handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+		if h.isBREDR(handle) {
 			return h.otherEvent(evt, buf)
 		}
+
+		return h.handleEncryptionChange(buf[2], handle, buf[5] != 0)
+
+	case EventKeyRefreshComplete:
+		// The status and handle. See Core v5.4 Vol 4 Part E section 7.7.39.
+		if len(buf) < 5 {
+			return ErrInvalidPacket
+		}
+		handle := binary.LittleEndian.Uint16(buf[3:]) & 0x0fff
+		if h.isBREDR(handle) {
+			return h.otherEvent(evt, buf)
+		}
+
+		return h.handleEncryptionChange(buf[2], handle, true)
 
 	case EventConnComplete:
 		if debug {
@@ -1650,6 +1696,7 @@ func (h *HCI) handleEventData(buf []byte) error {
 
 					return h.disconnectWithoutResponse(ev.Handle, ReasonLowResources)
 				}
+				h.setPeer(ev.Handle, ev.Role, ev.AddressType, ev.Address)
 				h.att.addConnection(ev.Handle)
 			}
 			h.queueConnectionEvent(ev)
@@ -1714,6 +1761,8 @@ func (h *HCI) handleEventData(buf []byte) error {
 			if debug {
 				println("LEMetaLongTermKeyRequest")
 			}
+
+			return h.handleLTKRequest(buf)
 
 		case LEMetaRemoteConnParamReq:
 			if debug {
