@@ -113,6 +113,7 @@ func TestATTClientRequestsOnAnUnknownConnection(t *testing.T) {
 
 func TestATTClientRequestsReturnAWriteError(t *testing.T) {
 	s, f := newTestATT(t)
+	s.ATT.setCCCD(testConnHandle, 3, cccdNotify)
 
 	for name, req := range map[string]func() error{
 		"ReadByGroupReq": func() error { return s.ATT.ReadByGroupReq(testConnHandle, 1, 0xffff, UUIDPrimaryService) },
@@ -410,22 +411,9 @@ func TestATTServerResponsesReturnAWriteError(t *testing.T) {
 }
 
 func TestATTServerReadEdges(t *testing.T) {
-	t.Run("descriptor without ReadCCCD", func(t *testing.T) {
+	t.Run("CCCD without notify", func(t *testing.T) {
 		s, f := newTestATT(t)
 		val := addTestCharacteristic(s, CharacteristicHandler{})
-		cccd := s.ATT.AddLocalAttribute(AttributeTypeDescriptor, val-1, UUIDClientCharacteristicConfig.UUID(), 0, nil)
-
-		if err := s.ATT.handleData(testConnHandle, []byte{OpReadReq, byte(cccd), byte(cccd >> 8)}); err != nil {
-			t.Fatalf("handleData: %v", err)
-		}
-		wantError(t, sentPDU(t, f, 0), OpReadReq, cccd, ble.ErrAttReadNotPermitted)
-	})
-
-	t.Run("ReadCCCD error", func(t *testing.T) {
-		s, f := newTestATT(t)
-		val := addTestCharacteristic(s, CharacteristicHandler{
-			ReadCCCD: func() (uint16, error) { return 0, errTestRead },
-		})
 		cccd := s.ATT.AddLocalAttribute(AttributeTypeDescriptor, val-1, UUIDClientCharacteristicConfig.UUID(), 0, nil)
 
 		if err := s.ATT.handleData(testConnHandle, []byte{OpReadReq, byte(cccd), byte(cccd >> 8)}); err != nil {
@@ -447,26 +435,28 @@ func TestATTServerReadEdges(t *testing.T) {
 
 func TestATTServerWriteEdges(t *testing.T) {
 	failWrite := func([]byte) (int, error) { return 0, errTestWrite }
-	failCCCD := func(uint16) error { return errTestWrite }
 	okWrite := func(d []byte) (int, error) { return len(d), nil }
-	okCCCD := func(uint16) error { return nil }
 
 	for _, tc := range []struct {
 		name     string
 		handler  CharacteristicHandler
 		cccd     bool
+		notify   bool
 		writeErr bool
 		wantErr  error
 		wantCode ble.AttributeProtocolError
 	}{
 		{name: "WriteValue error", handler: CharacteristicHandler{WriteValue: failWrite}, wantCode: ble.ErrAttWriteNotPermitted},
-		{name: "WriteCCCD error", handler: CharacteristicHandler{WriteCCCD: failCCCD}, cccd: true, wantCode: ble.ErrAttWriteNotPermitted},
+		{name: "CCCD without notify", cccd: true, wantCode: ble.ErrAttWriteNotPermitted},
 		{name: "value response write error", handler: CharacteristicHandler{WriteValue: okWrite}, writeErr: true, wantErr: errTestWrite},
-		{name: "CCCD response write error", handler: CharacteristicHandler{WriteCCCD: okCCCD}, cccd: true, writeErr: true, wantErr: errTestWrite},
+		{name: "CCCD response write error", cccd: true, notify: true, writeErr: true, wantErr: errTestWrite},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newTestATT(t)
 			target := addTestCharacteristic(s, tc.handler)
+			if tc.notify {
+				s.ATT.localCharacteristics[0].Properties |= propertyNotify
+			}
 			if tc.cccd {
 				target = s.ATT.AddLocalAttribute(AttributeTypeDescriptor, target-1, UUIDClientCharacteristicConfig.UUID(), 0, nil)
 			}

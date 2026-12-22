@@ -157,6 +157,8 @@ func TestATTNotificationIsCutPerConnection(t *testing.T) {
 		t.Fatalf("handleData: %v", err)
 	}
 	s.HCI.setBufferSize(251, 0)
+	s.ATT.setCCCD(testConnHandle, 0x0003, cccdNotify)
+	s.ATT.setCCCD(other, 0x0003, cccdNotify)
 	f.tx = nil
 
 	if err := s.ATT.SendNotification(0x0003, testData(100)); err != nil {
