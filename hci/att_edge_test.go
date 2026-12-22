@@ -214,12 +214,8 @@ func TestATTMalformedListResponses(t *testing.T) {
 func TestATTOpcodesWithNoAction(t *testing.T) {
 	// These are accepted and ignored, with no answer.
 	for _, pdu := range [][]byte{
-		{OpFindByTypeReq, 1, 0, 0xff, 0xff, 0x00, 0x28},
-		{OpPrepWriteReq, 3, 0, 0, 0},
-		{OpExecWriteReq, 1},
 		{OpHandleInd, 3, 0, 1},
 		{OpHandleCNF},
-		{OpReadMultiReq, 3, 0, 4, 0},
 		{OpSignedWriteCmd, 3, 0, 1},
 		{0xff, 1, 2, 3},
 	} {
@@ -230,6 +226,82 @@ func TestATTOpcodesWithNoAction(t *testing.T) {
 		if len(f.tx) != 0 {
 			t.Errorf("handleData(%#x) wrote %d packets; want none", pdu[0], len(f.tx))
 		}
+	}
+}
+
+func TestATTUnsupportedRequests(t *testing.T) {
+	for _, pdu := range [][]byte{
+		{OpReadMultiReq, 3, 0, 4, 0},
+		{OpPrepWriteReq, 3, 0, 0, 0},
+		{OpExecWriteReq, 1},
+		{0x20, 3, 0, 4, 0}, // Read Multiple Variable Request
+	} {
+		s, f := newTestATT(t)
+		if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
+			t.Fatalf("handleData(%#x) = %v; want nil", pdu[0], err)
+		}
+		wantError(t, sentPDU(t, f, 0), pdu[0], 0, ble.ErrAttRequestNotSupported)
+	}
+}
+
+func TestATTServerFindByType(t *testing.T) {
+	long := testUUID128.BytesLittleEndian()
+
+	for _, tc := range []struct {
+		name       string
+		start, end uint16
+		typ        ShortUUID
+		value      []byte
+		want       []byte
+		wantCode   ble.AttributeProtocolError
+	}{
+		{name: "one service", start: 1, end: 0xffff, typ: UUIDPrimaryService, value: []byte{0x01, 0x18}, want: []byte{5, 0, 8, 0}},
+		{name: "two services", start: 1, end: 0xffff, typ: UUIDPrimaryService, value: []byte{0x0f, 0x18}, want: []byte{1, 0, 4, 0, 9, 0, 12, 0}},
+		{name: "128 bit UUID", start: 1, end: 0xffff, typ: UUIDPrimaryService, value: long[:], want: []byte{13, 0, 16, 0}},
+		{name: "start after the first", start: 2, end: 0xffff, typ: UUIDPrimaryService, value: []byte{0x0f, 0x18}, want: []byte{9, 0, 12, 0}},
+		{name: "end before the last", start: 1, end: 8, typ: UUIDPrimaryService, value: []byte{0x0f, 0x18}, want: []byte{1, 0, 4, 0}},
+		{name: "not found", start: 1, end: 0xffff, typ: UUIDPrimaryService, value: []byte{0x0a, 0x18}, wantCode: ble.ErrAttNotFound},
+		{name: "no value", start: 1, end: 0xffff, typ: UUIDPrimaryService, wantCode: ble.ErrAttNotFound},
+		{name: "other type", start: 1, end: 0xffff, typ: UUIDCharacteristic, value: []byte{0x0f, 0x18}, wantCode: ble.ErrAttNotFound},
+		{name: "zero start", start: 0, end: 0xffff, typ: UUIDPrimaryService, value: []byte{0x0f, 0x18}, wantCode: ble.ErrAttInvalidHandle},
+		{name: "start after end", start: 5, end: 4, typ: UUIDPrimaryService, value: []byte{0x0f, 0x18}, wantCode: ble.ErrAttInvalidHandle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newTestATT(t)
+			s.ATT.AddLocalService(1, 4, ble.New16BitUUID(0x180f))
+			s.ATT.AddLocalService(5, 8, ble.New16BitUUID(0x1801))
+			s.ATT.AddLocalService(9, 12, ble.New16BitUUID(0x180f))
+			s.ATT.AddLocalService(13, 16, testUUID128)
+
+			pdu := []byte{OpFindByTypeReq, byte(tc.start), byte(tc.start >> 8), byte(tc.end), byte(tc.end >> 8), byte(tc.typ), byte(tc.typ >> 8)}
+			if err := s.ATT.handleData(testConnHandle, append(pdu, tc.value...)); err != nil {
+				t.Fatalf("handleData: %v", err)
+			}
+
+			got := sentPDU(t, f, 0)
+			if tc.want == nil {
+				wantError(t, got, OpFindByTypeReq, tc.start, tc.wantCode)
+				return
+			}
+			if want := append([]byte{OpFindByTypeResponse}, tc.want...); !bytes.Equal(got, want) {
+				t.Errorf("response = %x; want %x", got, want)
+			}
+		})
+	}
+}
+
+func TestATTServerFindByTypeFitsTheMTU(t *testing.T) {
+	s, f := newTestATT(t)
+	for i := range uint16(10) {
+		s.ATT.AddLocalService(i+1, i+1, ble.New16BitUUID(0x180f))
+	}
+
+	if err := s.ATT.handleData(testConnHandle, []byte{OpFindByTypeReq, 1, 0, 0xff, 0xff, 0x00, 0x28, 0x0f, 0x18}); err != nil {
+		t.Fatalf("handleData: %v", err)
+	}
+	// Five entries of 4 bytes fit in the default MTU of 23.
+	if n := len(sentPDU(t, f, 0)); n != 21 {
+		t.Errorf("response is %d bytes; want 21", n)
 	}
 }
 
