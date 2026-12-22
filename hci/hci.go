@@ -1514,11 +1514,11 @@ func (h *HCI) handleEventData(buf []byte) error {
 		}
 
 		h.removeConn(handle)
-		h.att.removeConnection(handle)
-		h.l2cap.removeConnection(handle)
 		if h.smp != nil {
 			h.smp.disconnected(handle)
 		}
+		h.att.removeConnection(handle)
+		h.l2cap.removeConnection(handle)
 
 		ev := ConnectionEvent{Disconnected: true}
 		ev.Handle = handle

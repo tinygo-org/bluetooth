@@ -149,12 +149,21 @@ type CharacteristicHandler struct {
 
 	// WriteValue stores a value written by a remote device.
 	WriteValue func(data []byte) (int, error)
+}
 
-	// ReadCCCD returns the Client Characteristic Configuration descriptor.
-	ReadCCCD func() (uint16, error)
+// propertyNotify is the Notify bit of the characteristic properties. See Core
+// v5.4 Vol 3 Part G section 3.3.1.1.
+const propertyNotify = 0x10
 
-	// WriteCCCD stores the Client Characteristic Configuration descriptor.
-	WriteCCCD func(value uint16) error
+// cccdNotify is the Notification bit of the Client Characteristic
+// Configuration. See Core v5.4 Vol 3 Part G section 3.3.3.3.
+const cccdNotify = 0x0001
+
+// cccd is the Client Characteristic Configuration that one client wrote for
+// the characteristic with this value handle.
+type cccd struct {
+	handle uint16
+	value  uint16
 }
 
 // Characteristic is a characteristic found on a remote device, or one that
@@ -325,6 +334,8 @@ type ConnectionData struct {
 	lastErrorHandle uint16
 	lastErrorCode   ble.AttributeProtocolError
 	maxMTU          uint16
+
+	cccds []cccd
 }
 
 // ATT is the Attribute Protocol layer.
@@ -339,8 +350,8 @@ type ATT struct {
 	txMu  sync.Mutex
 	txbuf [MaximumMTU]byte
 
-	// mu guards connections, connectionsData and the fields of each
-	// ConnectionData. It is never held while sending or waiting.
+	// mu guards connections, connectionsData, the fields of each
+	// ConnectionData and bondCCCDs. It is never held while sending or waiting.
 	mu                   sync.Mutex
 	connections          []uint16
 	connectionsData      map[uint16]*ConnectionData
@@ -348,6 +359,9 @@ type ATT struct {
 	localServices        []Service
 	localCharacteristics []Characteristic
 	attributes           []attribute
+
+	// bondCCCDs are the values of the bonded client while it is away.
+	bondCCCDs []cccd
 }
 
 func newATT(hci *HCI) *ATT {
@@ -565,8 +579,9 @@ func (a *ATT) sendReq(handle uint16, data []byte) error {
 	return nil
 }
 
-// SendNotification sends a value to each connection with the link security
-// needed to read it.
+// SendNotification sends a value to each connection that turned on
+// notifications for the characteristic with this value handle, and that has the
+// link security needed to read it.
 func (a *ATT) SendNotification(handle uint16, data []byte) error {
 	if debug {
 		println("att.sendNotifications:", handle, "data:", hex.EncodeToString(data))
@@ -582,8 +597,14 @@ func (a *ATT) SendNotification(handle uint16, data []byte) error {
 	n := 3 + copy(a.txbuf[3:], data)
 
 	var conns [MaxConnections]uint16
+	count := 0
 	a.mu.Lock()
-	count := copy(conns[:], a.connections)
+	for _, connection := range a.connections {
+		if count < len(conns) && a.cccd(connection, handle)&cccdNotify != 0 {
+			conns[count] = connection
+			count++
+		}
+	}
 	a.mu.Unlock()
 
 	level := uint8(SecurityOpen)
@@ -1273,15 +1294,14 @@ func (a *ATT) handleRead(handle uint16, opcode uint8, attrHandle uint16, offset 
 		}
 
 		c := a.findCharacteristic(attr.parent)
-		if c == nil || c.handler.ReadCCCD == nil {
+		if c == nil || c.Properties&propertyNotify == 0 {
 			break
 		}
 
-		cccd, err := c.handler.ReadCCCD()
-		if err != nil {
-			return a.sendError(handle, opcode, attrHandle, ble.ErrAttReadNotPermitted)
-		}
-		binary.LittleEndian.PutUint16(response[1:], cccd)
+		a.mu.Lock()
+		v := a.cccd(handle, c.ValueHandle)
+		a.mu.Unlock()
+		binary.LittleEndian.PutUint16(response[1:], v)
 		value = response[1:3]
 		readable = true
 	}
@@ -1335,14 +1355,12 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 		}
 
 		c := a.findCharacteristic(attr.parent)
-		if c != nil && c.handler.WriteCCCD != nil {
+		if c != nil && c.Properties&propertyNotify != 0 {
 			// The CCCD value is 2 bytes. See Core v5.4 Vol 3 Part G section 3.3.3.3.
 			if len(data) != 2 {
 				return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttInvalidLength)
 			}
-			if err := c.handler.WriteCCCD(binary.LittleEndian.Uint16(data)); err != nil {
-				return a.sendError(handle, OpWriteReq, attrHandle, ble.ErrAttWriteNotPermitted)
-			}
+			a.setCCCD(handle, c.ValueHandle, binary.LittleEndian.Uint16(data))
 
 			if err := a.hci.SendACLPacket(handle, CIDATT, []byte{OpWriteResponse}); err != nil {
 				return err
@@ -1473,6 +1491,77 @@ func (a *ATT) removeConnection(handle uint16) error {
 	}
 
 	return nil
+}
+
+// cccd returns the value that a connection has for a characteristic. It is zero
+// until the client writes it. The caller holds mu.
+func (a *ATT) cccd(connection, valueHandle uint16) uint16 {
+	if cd, ok := a.connectionsData[connection]; ok {
+		for _, c := range cd.cccds {
+			if c.handle == valueHandle {
+				return c.value
+			}
+		}
+	}
+
+	return 0
+}
+
+func (a *ATT) setCCCD(connection, valueHandle, value uint16) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cd, ok := a.connectionsData[connection]
+	if !ok {
+		return
+	}
+	for i := range cd.cccds {
+		if cd.cccds[i].handle == valueHandle {
+			cd.cccds[i].value = value
+			return
+		}
+	}
+	cd.cccds = append(cd.cccds, cccd{valueHandle, value})
+}
+
+// saveCCCDs keeps the values of a connection for the bonded client.
+func (a *ATT) saveCCCDs(connection uint16) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if cd, ok := a.connectionsData[connection]; ok {
+		a.bondCCCDs = append(a.bondCCCDs[:0], cd.cccds...)
+	}
+}
+
+// restoreCCCDs gives a connection the saved values. A value that the client
+// already wrote on this connection stays.
+func (a *ATT) restoreCCCDs(connection uint16) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	cd, ok := a.connectionsData[connection]
+	if !ok {
+		return
+	}
+
+	written := cd.cccds
+next:
+	for _, s := range a.bondCCCDs {
+		for _, c := range written {
+			if c.handle == s.handle {
+				continue next
+			}
+		}
+		cd.cccds = append(cd.cccds, s)
+	}
+}
+
+func (a *ATT) clearBondCCCDs() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.bondCCCDs = nil
 }
 
 func (a *ATT) AddLocalAttribute(typ AttributeType, parent uint16, uuid ble.UUID, permissions uint8, value []byte) uint16 {

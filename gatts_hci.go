@@ -13,7 +13,6 @@ type Characteristic struct {
 	handle      uint16
 	permissions CharacteristicPermissions
 	value       []byte
-	cccd        uint16
 }
 
 // newCharHandler returns the ATT callback set for a characteristic, so that
@@ -22,8 +21,6 @@ func newCharHandler(c *Characteristic) hci.CharacteristicHandler {
 	return hci.CharacteristicHandler{
 		ReadValue:  c.readValue,
 		WriteValue: c.Write,
-		ReadCCCD:   c.readCCCD,
-		WriteCCCD:  c.writeCCCD,
 	}
 }
 
@@ -129,30 +126,11 @@ func (c *Characteristic) Write(p []byte) (n int, err error) {
 
 	c.value = append(c.value[:0], p...)
 
-	if c.cccd&0x01 != 0 {
-		// send notification
+	if c.permissions.Notify() {
 		c.adapter.att.SendNotification(c.handle, c.value)
 	}
 
 	return len(p), nil
-}
-
-func (c *Characteristic) readCCCD() (uint16, error) {
-	if !c.permissions.Notify() {
-		return 0, errNoNotify
-	}
-
-	return c.cccd, nil
-}
-
-func (c *Characteristic) writeCCCD(val uint16) error {
-	if !c.permissions.Notify() {
-		return errNoNotify
-	}
-
-	c.cccd = val
-
-	return nil
 }
 
 func (c *Characteristic) readValue() ([]byte, error) {

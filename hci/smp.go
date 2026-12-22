@@ -76,6 +76,13 @@ const (
 	dhKeyReady
 )
 
+// The states of the link to the bonded peer.
+const (
+	bondLinkNone = iota
+	bondLinkKeySent
+	bondLinkEncrypted
+)
+
 var (
 	errPairingDisabled = errors.New("bluetooth: pairing is not enabled")
 	errNoRandom        = errors.New("bluetooth: no random bytes")
@@ -411,6 +418,10 @@ type smp struct {
 	bnd     Bond
 	hasBond bool
 
+	// The link that encrypts with the key of the bond.
+	bndHandle uint16
+	bndLink   uint8
+
 	// The pairing that runs.
 	handle  uint16
 	phase   uint8
@@ -452,6 +463,8 @@ func (s *smp) setBond(b *Bond) {
 	} else {
 		s.bnd, s.hasBond = *b, true
 	}
+	s.bndLink = bondLinkNone
+	s.h.att.clearBondCCCDs()
 }
 
 func (s *smp) send(pdu []byte) error {
@@ -824,6 +837,9 @@ func (s *smp) ltkRequest(handle uint16, rnd []byte, ediv uint16) error {
 	}
 
 	if s.hasBond && ediv == s.bnd.EDIV && r == s.bnd.Rand && s.h.isPeer(handle, &s.bnd) {
+		if s.bndLink != bondLinkEncrypted || s.bndHandle != handle {
+			s.bndHandle, s.bndLink = handle, bondLinkKeySent
+		}
 		return s.h.ltkReply(handle, &s.bnd.LTK)
 	}
 
@@ -835,6 +851,7 @@ func (s *smp) ltkRequest(handle uint16, rnd []byte, ediv uint16) error {
 // Part H section 3.6.1.
 func (s *smp) encrypted(handle uint16, status uint8, on bool) error {
 	if s.phase != smpWaitEncryption || handle != s.handle {
+		s.bondEncrypted(handle, on)
 		return nil
 	}
 
@@ -857,11 +874,25 @@ func (s *smp) encrypted(handle uint16, status uint8, on bool) error {
 		}
 
 		s.setBond(&b)
+		s.bndHandle, s.bndLink = handle, bondLinkEncrypted
 	}
 
 	s.finish(0)
 
 	return nil
+}
+
+// bondEncrypted gives the bonded peer its CCCD values back. It waits for
+// encryption, since only that proves the peer has the key.
+func (s *smp) bondEncrypted(handle uint16, on bool) {
+	switch {
+	case s.bndLink == bondLinkNone || handle != s.bndHandle:
+	case !on:
+		s.bndLink = bondLinkNone
+	case s.bndLink == bondLinkKeySent:
+		s.bndLink = bondLinkEncrypted
+		s.h.att.restoreCCCDs(handle)
+	}
 }
 
 // distributeLTK makes a new LTK, EDIV and Rand and sends them to the
@@ -894,7 +925,14 @@ func (s *smp) distributeLTK(b *Bond) error {
 	return s.send(id[:])
 }
 
+// disconnected runs before ATT forgets the connection.
 func (s *smp) disconnected(handle uint16) {
+	if handle == s.bndHandle {
+		if s.bndLink == bondLinkEncrypted {
+			s.h.att.saveCCCDs(handle)
+		}
+		s.bndLink = bondLinkNone
+	}
 	if handle == s.handle {
 		s.finish(smpReasonUnspecified)
 	}

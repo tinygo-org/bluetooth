@@ -307,18 +307,13 @@ func TestATTServerWriteCCCD(t *testing.T) {
 	cccd := s.ATT.AddLocalAttribute(AttributeTypeDescriptor, chr,
 		UUIDClientCharacteristicConfig.UUID(), 0, []byte{0, 0})
 
-	var got uint16
-	s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
-		CharacteristicHandler{
-			WriteCCCD: func(v uint16) error { got = v; return nil },
-			ReadCCCD:  func() (uint16, error) { return got, nil },
-		})
+	s.ATT.AddLocalCharacteristic(chr, propertyNotify, val, ble.New16BitUUID(0x2a19), CharacteristicHandler{})
 
 	pdu := []byte{OpWriteReq, byte(cccd), byte(cccd >> 8), 0x01, 0x00}
 	if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
 		t.Fatalf("handleData: %v", err)
 	}
-	if got != 0x0001 {
+	if got := s.ATT.cccd(testConnHandle, val); got != 0x0001 {
 		t.Errorf("CCCD = %#x; want 0x1", got)
 	}
 
@@ -347,18 +342,14 @@ func TestATTServerWriteCCCDBadLength(t *testing.T) {
 		cccd := s.ATT.AddLocalAttribute(AttributeTypeDescriptor, chr,
 			UUIDClientCharacteristicConfig.UUID(), 0, []byte{0, 0})
 
-		called := false
-		s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
-			CharacteristicHandler{
-				WriteCCCD: func(v uint16) error { called = true; return nil },
-			})
+		s.ATT.AddLocalCharacteristic(chr, propertyNotify, val, ble.New16BitUUID(0x2a19), CharacteristicHandler{})
 
 		pdu := append([]byte{OpWriteReq, byte(cccd), byte(cccd >> 8)}, value...)
 		if err := s.ATT.handleData(testConnHandle, pdu); err != nil {
 			t.Fatalf("handleData: %v", err)
 		}
-		if called {
-			t.Errorf("value % x: WriteCCCD called", value)
+		if got := s.ATT.cccd(testConnHandle, val); got != 0 {
+			t.Errorf("value % x: CCCD = %#x; want 0", value, got)
 		}
 		resp := sentPDU(t, f, 0)
 		want := []byte{OpError, OpWriteReq, byte(cccd), byte(cccd >> 8), byte(ble.ErrAttInvalidLength)}
@@ -622,6 +613,7 @@ func TestATTWriteCommandNeedsNoResponse(t *testing.T) {
 
 func TestATTSendNotification(t *testing.T) {
 	s, f := newTestATT(t)
+	s.ATT.setCCCD(testConnHandle, 0x0003, cccdNotify)
 
 	if err := s.ATT.SendNotification(0x0003, []byte{0x42}); err != nil {
 		t.Fatalf("SendNotification: %v", err)

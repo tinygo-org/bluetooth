@@ -116,6 +116,7 @@ func TestATTNotificationSecurity(t *testing.T) {
 			if tc.encrypted {
 				c.encrypt(0)
 			}
+			c.s.ATT.setCCCD(c.handle, val, cccdNotify)
 			c.f.tx = nil
 
 			if err := c.s.ATT.SendNotification(val, []byte{42}); err != nil {
