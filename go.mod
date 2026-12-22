@@ -12,7 +12,7 @@ require (
 	golang.org/x/crypto v0.26.0
 	golang.org/x/sys v0.23.0
 	tinygo.org/x/drivers v0.37.0
-	tinygo.org/x/espradio v0.6.1-0.20261218154142-994ee26c153c
+	tinygo.org/x/espradio v0.6.1-0.20261219165959-d9a7d2abc8b0
 	tinygo.org/x/tinyfont v0.6.0
 	tinygo.org/x/tinyterm v0.5.0
 )
