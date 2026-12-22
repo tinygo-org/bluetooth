@@ -22,7 +22,7 @@ require (
 	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/soypat/lneto v0.4.1-0.20261215172149-d121c124f3d9 // indirect
 	github.com/soypat/seqs v0.0.0-20260125140838-2c1c6b1bd69e // indirect
-	github.com/tinygo-org/pio v0.3.0 // indirect
+	github.com/tinygo-org/pio v0.3.1-0.20261222100307-d403faad3516 // indirect
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
 	golang.org/x/term v0.23.0 // indirect
 )
