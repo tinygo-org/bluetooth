@@ -151,3 +151,11 @@ func TestSMPCryptoAllocs(t *testing.T) {
 		t.Errorf("allocated %v times per run", allocs)
 	}
 }
+
+// Core v5.4 Vol 3 Part H Appendix D.7.
+func TestSMPAh(t *testing.T) {
+	var c smpCrypto
+	irk := [16]byte(unhex(t, "ec0234a3 57c8ad05 341010a6 0a397d9b"))
+	got := c.ah(&irk, [3]byte{0x70, 0x81, 0x94})
+	checkHex(t, "ah", got[:], "0dfbaa")
+}

@@ -28,24 +28,22 @@ func (a *Adapter) EnablePairing(params PairingParams) error {
 // RemoveBond forgets the bonded central and disconnects it if it is
 // connected. The next central to connect can pair again.
 func (a *Adapter) RemoveBond() error {
-	b := a.hci.Bond()
-	a.hci.RemoveBond()
-	if b == nil {
-		return nil
-	}
-
-	mac := makeAddress(b.Address)
-
 	a.devicesMu.Lock()
 	var handles []uint16
 	for _, d := range a.connectedDevices {
-		if d.Address.MAC == mac {
-			handles = append(handles, d.handle)
-		}
+		handles = append(handles, d.handle)
 	}
 	a.devicesMu.Unlock()
 
+	bonded := handles[:0]
 	for _, h := range handles {
+		if a.hci.Bonded(h) {
+			bonded = append(bonded, h)
+		}
+	}
+	a.hci.RemoveBond()
+
+	for _, h := range bonded {
 		if err := a.hci.Disconnect(h); err != nil {
 			return err
 		}
