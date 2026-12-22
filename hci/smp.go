@@ -20,6 +20,8 @@ const (
 	smpPairingFailed         = 0x05
 	smpEncryptionInformation = 0x06
 	smpCentralIdentification = 0x07
+	smpIdentityInformation   = 0x08
+	smpIdentityAddress       = 0x09
 	smpSecurityRequest       = 0x0b
 	smpPairingPublicKey      = 0x0c
 	smpPairingDHKeyCheck     = 0x0d
@@ -47,6 +49,7 @@ const (
 	smpAuthSC          = 0x08
 
 	smpKeyDistEnc = 0x01
+	smpKeyDistID  = 0x02
 
 	smpMinKeySize = 7
 	smpMaxKeySize = 16
@@ -67,6 +70,8 @@ const (
 	smpWaitRandom
 	smpWaitDHKeyCheck
 	smpWaitEncryption
+	smpWaitIdentity
+	smpWaitIdentityAddress
 )
 
 // The states of the LE Secure Connections DHKey.
@@ -89,14 +94,18 @@ var (
 	errPairingTimedOut = errors.New("bluetooth: pairing timed out on this connection")
 )
 
-// Bond is the key of one bonded peer. LTK and Rand are in the order of the
+// Bond is the key of one bonded peer. The keys and Rand are in the order of the
 // HCI commands and SMP PDUs, least significant octet first.
+//
+// Address is the identity address when the peer sent one. IRK then finds the
+// peer behind a resolvable private address, and is zero if there is none.
 type Bond struct {
 	AddressType uint8
 	Address     [6]byte
 	LTK         [16]byte
 	EDIV        uint16
 	Rand        [8]byte
+	IRK         [16]byte
 }
 
 // The kinds of SecurityEvent.
@@ -147,6 +156,7 @@ type smpHandler interface {
 	process() error
 	securityRequest(handle uint16) error
 	bond() *Bond
+	isBonded(handle uint16) bool
 	setBond(b *Bond)
 }
 
@@ -276,25 +286,18 @@ func (h *HCI) Encrypted(handle uint16) bool {
 	return c != nil && c.encrypted
 }
 
-// bonded reports whether the peer of an LE link has the bond. The caller is
-// the poller.
-func (h *HCI) bonded(handle uint16) bool {
-	if h.smp == nil {
-		return false
-	}
-	b := h.smp.bond()
+// Bonded reports whether the peer of an LE link has the address of the bonded
+// one. Only encryption proves that it has the key.
+func (h *HCI) Bonded(handle uint16) bool {
+	h.pollMu.Lock()
+	defer h.pollMu.Unlock()
 
-	return b != nil && h.isPeer(handle, b)
+	return h.bonded(handle)
 }
 
-// isPeer reports whether the peer of an LE link is the bonded one.
-func (h *HCI) isPeer(handle uint16, b *Bond) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	c := h.findConn(handle)
-
-	return c != nil && c.peer == b.Address && c.peerType&1 == b.AddressType&1
+// bonded is Bonded for the poller.
+func (h *HCI) bonded(handle uint16) bool {
+	return h.smp != nil && h.smp.isBonded(handle)
 }
 
 // NextSecurityEvent takes the oldest queued security event. It returns nil
@@ -428,6 +431,7 @@ type smp struct {
 	useSC   bool
 	bondNow bool
 	keyDist uint8
+	wantID  bool
 	keySize uint8
 	gen     uint32
 	last    time.Time
@@ -446,6 +450,9 @@ type smp struct {
 
 	// ltk is the STK or LTK to encrypt with, in HCI order.
 	ltk [16]byte
+
+	// newBond is the bond of the pairing that runs, until all keys are here.
+	newBond Bond
 }
 
 func (s *smp) bond() *Bond {
@@ -454,6 +461,49 @@ func (s *smp) bond() *Bond {
 	}
 
 	return &s.bnd
+}
+
+// isBonded reports whether the peer of a link is the bonded one, by its
+// address or by its resolvable private address.
+func (s *smp) isBonded(handle uint16) bool {
+	if !s.hasBond {
+		return false
+	}
+
+	s.h.mu.Lock()
+	c := s.h.findConn(handle)
+	var peer [6]byte
+	var random bool
+	if c != nil {
+		peer, random = c.peer, c.peerType&1 == 1
+	}
+	s.h.mu.Unlock()
+
+	switch {
+	case c == nil:
+		return false
+	case peer == s.bnd.Address && random == (s.bnd.AddressType&1 == 1):
+		return true
+	}
+
+	return random && s.resolve(&peer)
+}
+
+// resolve reports whether the IRK of the bond made a resolvable private
+// address. See Core v5.4 Vol 6 Part B section 1.3.2.2.
+func (s *smp) resolve(addr *[6]byte) bool {
+	if addr[5]>>6 != 0x01 || s.bnd.IRK == [16]byte{} {
+		return false
+	}
+
+	var a [6]byte
+	swap(a[:], addr[:])
+	var irk [16]byte
+	swap(irk[:], s.bnd.IRK[:])
+	hash := s.crypto.ah(&irk, [3]byte(a[0:3]))
+	clear(irk[:])
+
+	return hash == [3]byte(a[3:6])
 }
 
 // setBond stores a copy of b, or forgets the bond if b is nil.
@@ -496,6 +546,7 @@ func (s *smp) finish(reason uint8) {
 	s.gen++
 	clear(s.dhKey[:])
 	clear(s.ltk[:])
+	s.newBond = Bond{}
 	clear(s.na[:])
 	clear(s.nb[:])
 	s.crypto.zeroize()
@@ -560,6 +611,15 @@ func (s *smp) handlePDU(handle uint16, buf []byte) error {
 			return s.checkDHKey()
 		}
 		return nil
+	case code == smpIdentityInformation && s.phase == smpWaitIdentity && len(buf) == 17:
+		copy(s.newBond.IRK[:], buf[1:])
+		s.phase = smpWaitIdentityAddress
+		return nil
+	case code == smpIdentityAddress && s.phase == smpWaitIdentityAddress && len(buf) == 8 && buf[1] <= 1:
+		s.newBond.AddressType = buf[1]
+		copy(s.newBond.Address[:], buf[2:])
+		s.finishBond()
+		return nil
 	case code > smpPairingDHKeyCheck:
 		return s.fail(smpReasonCommandNotSupported)
 	}
@@ -610,12 +670,17 @@ func (s *smp) pairingRequest(handle uint16, req []byte) error {
 	}
 
 	// The LE Secure Connections LTK comes from f5, so only legacy pairing
-	// sends one. This side asks for no keys.
+	// sends one. This side asks for the identity, to know the peer again when
+	// its private address changes.
 	s.keyDist = 0
 	if s.bondNow && !s.useSC {
 		s.keyDist = req[6] & smpKeyDistEnc
 	}
 	res[6] = s.keyDist
+	s.wantID = s.bondNow && req[5]&smpKeyDistID != 0
+	if s.wantID {
+		res[5] = smpKeyDistID
+	}
 
 	s.handle = handle
 	s.gen++
@@ -836,7 +901,7 @@ func (s *smp) ltkRequest(handle uint16, rnd []byte, ediv uint16) error {
 		return s.h.ltkReply(handle, &s.ltk)
 	}
 
-	if s.hasBond && ediv == s.bnd.EDIV && r == s.bnd.Rand && s.h.isPeer(handle, &s.bnd) {
+	if s.hasBond && ediv == s.bnd.EDIV && r == s.bnd.Rand && s.isBonded(handle) {
 		if s.bndLink != bondLinkEncrypted || s.bndHandle != handle {
 			s.bndHandle, s.bndLink = handle, bondLinkKeySent
 		}
@@ -863,23 +928,37 @@ func (s *smp) encrypted(handle uint16, status uint8, on bool) error {
 	// A legacy pairing makes a bond only when the initiator asks for the LTK.
 	s.bondNow = s.bondNow && (s.useSC || s.keyDist&smpKeyDistEnc != 0)
 	if s.bondNow {
-		b := Bond{AddressType: s.iat}
-		swap(b.Address[:], s.ia[:])
+		s.newBond = Bond{AddressType: s.iat}
+		swap(s.newBond.Address[:], s.ia[:])
 
 		if s.useSC {
-			b.LTK = s.ltk
-		} else if err := s.distributeLTK(&b); err != nil {
+			s.newBond.LTK = s.ltk
+		} else if err := s.distributeLTK(&s.newBond); err != nil {
 			s.finish(smpReasonUnspecified)
 			return err
 		}
-
-		s.setBond(&b)
-		s.bndHandle, s.bndLink = handle, bondLinkEncrypted
 	}
 
-	s.finish(0)
+	// The peer sends its identity after the keys of this side. See Core v5.4
+	// Vol 3 Part H section 3.6.1.
+	if s.wantID {
+		s.phase = smpWaitIdentity
+		s.last = time.Now()
+		return nil
+	}
+
+	s.finishBond()
 
 	return nil
+}
+
+// finishBond ends a pairing that has all its keys.
+func (s *smp) finishBond() {
+	if s.bondNow {
+		s.setBond(&s.newBond)
+		s.bndHandle, s.bndLink = s.handle, bondLinkEncrypted
+	}
+	s.finish(0)
 }
 
 // bondEncrypted gives the bonded peer its CCCD values back. It waits for

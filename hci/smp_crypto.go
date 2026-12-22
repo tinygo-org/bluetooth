@@ -61,6 +61,14 @@ func (c *smpCrypto) s1(k, r1, r2 *[16]byte) [16]byte {
 	return c.e(k, &r)
 }
 
+// ah is the random address hash function (section 2.2.2).
+func (c *smpCrypto) ah(irk *[16]byte, prand [3]byte) [3]byte {
+	var r [16]byte
+	copy(r[13:], prand[:])
+	h := c.e(irk, &r)
+	return [3]byte(h[13:])
+}
+
 // f4 is the LE Secure Connections confirm value function (section 2.2.6).
 func (c *smpCrypto) f4(u, v *[32]byte, x *[16]byte, z byte) [16]byte {
 	var m [65]byte
