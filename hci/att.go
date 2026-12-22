@@ -1,6 +1,7 @@
 package hci
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -637,6 +638,12 @@ func attIsResponse(opcode uint8) bool {
 	return false
 }
 
+// attIsRequest reports whether an opcode is a request. Requests are even, and
+// bit 6 marks a command. See Core v5.4 Vol 3 Part F sections 3.3.1 and 3.4.8.
+func attIsRequest(opcode uint8) bool {
+	return opcode&0x41 == 0
+}
+
 // attEntryLength validates the entry length of a list response. The length
 // comes off the wire, so a zero would loop forever and an oversized one would
 // read past the end.
@@ -781,6 +788,12 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 			println("att.handleData: OpFindByTypeReq")
 		}
 
+		startHandle := binary.LittleEndian.Uint16(buf[1:])
+		endHandle := binary.LittleEndian.Uint16(buf[3:])
+		uuid := ShortUUID(binary.LittleEndian.Uint16(buf[5:]))
+
+		return a.handleFindByTypeReq(handle, startHandle, endHandle, uuid, buf[7:])
+
 	case OpReadByTypeReq:
 		if debug {
 			println("att.handleData: OpReadByTypeReq")
@@ -903,16 +916,6 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 		}
 		cd.responded = true
 
-	case OpPrepWriteReq:
-		if debug {
-			println("att.handleData: OpPrepWriteReq")
-		}
-
-	case OpExecWriteReq:
-		if debug {
-			println("att.handleData: OpExecWriteReq")
-		}
-
 	case OpHandleNotify:
 		if debug {
 			println("att.handleData: OpHandleNotify")
@@ -941,11 +944,6 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 			println("att.handleData: OpHandleCNF")
 		}
 
-	case OpReadMultiReq:
-		if debug {
-			println("att.handleData: OpReadMultiReq")
-		}
-
 	case OpSignedWriteCmd:
 		if debug {
 			println("att.handleData: OpSignedWriteCmd")
@@ -953,7 +951,13 @@ func (a *ATT) handleData(handle uint16, buf []byte) error {
 
 	default:
 		if debug {
-			println("att.handleData: unknown")
+			println("att.handleData: unsupported", buf[0])
+		}
+
+		// The client waits 30 s for a reply to each request and then drops the
+		// link. See Core v5.4 Vol 3 Part F sections 3.3.3 and 3.4.1.1.
+		if attIsRequest(buf[0]) {
+			return a.sendError(handle, buf[0], 0, ble.ErrAttRequestNotSupported)
 		}
 	}
 
@@ -1020,6 +1024,48 @@ func (a *ATT) handleReadByGroupReq(handle, start, end uint16, uuid ShortUUID) er
 
 		return nil
 	}
+}
+
+// handleFindByTypeReq finds the primary services with a UUID. See Core v5.4
+// Vol 3 Part F section 3.4.3.3 and Part G section 4.4.2.
+func (a *ATT) handleFindByTypeReq(handle, start, end uint16, typ ShortUUID, value []byte) error {
+	if start == 0 || start > end {
+		return a.sendError(handle, OpFindByTypeReq, start, ble.ErrAttInvalidHandle)
+	}
+
+	var response [maximumMTUBufferLen]byte
+	response[0] = OpFindByTypeResponse
+	pos := 1
+	limit := min(int(a.MTU(handle)), len(response))
+
+	if typ == UUIDPrimaryService {
+		for i := range a.localServices {
+			s := &a.localServices[i]
+			if s.StartHandle < start || s.StartHandle > end {
+				continue
+			}
+
+			var entry [20]byte
+			n, err := s.marshal(entry[:])
+			if err != nil {
+				return err
+			}
+			// The entry is the two handles and then the UUID.
+			if !bytes.Equal(entry[4:n], value) {
+				continue
+			}
+			if pos+4 > limit {
+				break
+			}
+			pos += copy(response[pos:], entry[:4])
+		}
+	}
+
+	if pos == 1 {
+		return a.sendError(handle, OpFindByTypeReq, start, ble.ErrAttNotFound)
+	}
+
+	return a.hci.SendACLPacket(handle, CIDATT, response[:pos])
 }
 
 func (a *ATT) handleReadByTypeReq(handle, start, end uint16, uuid ShortUUID) error {
