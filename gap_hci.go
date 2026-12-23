@@ -308,17 +308,14 @@ type deviceInternal struct {
 	notificationRegistrations []notificationRegistration
 }
 
-// Disconnect from the BLE device.
+// Disconnect from the BLE device. The event loop forgets the device when the
+// disconnect completes.
 func (d Device) Disconnect() error {
 	if debug {
 		println("Disconnect")
 	}
-	if err := d.adapter.hci.Disconnect(d.handle); err != nil {
-		return err
-	}
 
-	d.adapter.removeConnection(d)
-	return nil
+	return d.adapter.hci.Disconnect(d.handle)
 }
 
 // SetDataLength asks the controller to send link layer payloads of up to
