@@ -1,65 +1,43 @@
 # How to contribute
 
-Thank you for your interest in improving the Go Bluetooth module.
+Thank you for your interest in improving Go Bluetooth.
 
-We would like your help to make this project better, so we appreciate any contributions. See if one of the following descriptions matches your situation:
+Please read these pages first. They apply to this repo too.
 
-### New to Bluetooth Programming
+- [Contributing guide](https://tinygo.org/docs/guides/contributing/)
+- [AI tool policy](https://tinygo.org/docs/guides/contributing/ai-tool-use/), if you use such tools
 
-We'd love to get your feedback on getting started with the Go Bluetooth. Run into any difficulty, confusion, or anything else? You are not alone. We want to know about your experience, so we can help the next people. Please open a Github issue with your questions, or you can also get in touch directly with us on our Slack channel at [https://gophers.slack.com/messages/CDJD3SUP6](https://gophers.slack.com/messages/CDJD3SUP6).
+The rest of this page covers what is different for Go Bluetooth.
 
-### Something in the Go Bluetooth package is not working as you expect
+## Add a new API
 
-Please open a Github issue with your problem, and we will be happy to assist.
+Please open a GitHub issue before you start on a new feature. Someone else may already be working on it.
 
-### Something related to Bluetooth programming that you want/need does not appear to be in Go Bluetooth
+If your contribution includes a new API that does not exist yet for any Bluetooth stack, make sure it is portable.
 
-We probably have not implemented it yet. Your pull request adding the functionality would be greatly appreciated.
+- Ideally, add support for two different Bluetooth APIs at the same time, for example CoreBluetooth and BlueZ.
+- If you cannot do that, explain why the feature also fits a different API. Include links to its documentation.
 
-Please open a Github issue. We want to help, and also make sure that there is no duplications of efforts. Sometimes what you need is already being worked on by someone else.
+## Branches
 
-If your contribution includes a new API (one that does not exist yet for any BLE stack), please make sure it is portable:
-
-  * Ideally, add support for it to two different Bluetooth APIs at the same time, for example CoreBluetooth and BlueZ.
-  * If you are unable to do so, please explain (with links to documentation!) why this feature also fits a different API.
-
-## How to use our Github repository
-
-The `release` branch of this repo will always have the latest released version of the Go Bluetooth module. All of the active development work for the next release will take place in the `dev` branch. The Go Bluetooth module will use semantic versioning and will create a tag/release for each release.
-
-Here is how to contribute back some code or documentation:
-
-- Fork repo
-- Create a feature branch off of the `dev` branch
-- Make some useful change
-- Make sure the tests still pass
-- Submit a pull request against the `dev` branch.
-- Be kind
+Start your branch from `dev` and open the pull request against `dev`. The `release` branch has the latest released version.
 
 ## How to run tests
 
-To run the bare metal tests:
+Run the unit tests.
 
 ```
-make smoketest-tinygo
+go test ./ ./ble ./hci ./classic/...
 ```
 
-To run tests for a specific operating system:
+Then build the examples for the systems your change affects.
 
-```
-make smoketest-linux
-```
+| System | Command |
+|--------|---------|
+| Microcontrollers | `make smoketest-tinygo` |
+| Linux | `make smoketest-linux` |
+| Windows | `make smoketest-windows` |
+| Browser | `make smoketest-wasm` |
+| macOS, on a Mac | `make smoketest-macos` |
 
-or
-
-```
-make smoketest-macos
-```
-
-or
-
-```
-make smoketest-windows
-```
-
-You should be able to run the tests for your own operating system. Note that cross-compilation may or may not work, depending on which tools you have installed.
+The microcontroller and browser builds need TinyGo. The Linux and Windows builds work from any system.
