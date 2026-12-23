@@ -248,6 +248,10 @@ func (a *Adapter) completeConnect(ev *hci.ConnectionComplete) (Device, bool) {
 }
 
 func (a *Adapter) handleDisconnection(handle uint16, reason uint8) {
+	// A disconnect can end a pairing. Its result needs the device, so deliver
+	// it first.
+	a.deliverSecurityEvents()
+
 	d := a.findConnection(handle)
 	if d.deviceInternal == nil {
 		d = Device{

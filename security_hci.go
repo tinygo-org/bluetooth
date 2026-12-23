@@ -28,9 +28,9 @@ func (a *Adapter) EnablePairing(params PairingParams) error {
 // RemoveBond forgets the bonded central and disconnects it if it is
 // connected. The next central to connect can pair again.
 func (a *Adapter) RemoveBond() error {
-	b, ok := a.hci.Bond()
+	b := a.hci.Bond()
 	a.hci.RemoveBond()
-	if !ok {
+	if b == nil {
 		return nil
 	}
 
@@ -78,9 +78,15 @@ func (a *Adapter) handleSecurityEvents() {
 		println("error processing security:", err.Error())
 	}
 
+	a.deliverSecurityEvents()
+}
+
+// deliverSecurityEvents gives the queued pairing results to the callback
+// goroutine.
+func (a *Adapter) deliverSecurityEvents() {
 	for {
-		ev, ok := a.hci.NextSecurityEvent()
-		if !ok {
+		ev := a.hci.NextSecurityEvent()
+		if ev == nil {
 			return
 		}
 

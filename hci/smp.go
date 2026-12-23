@@ -697,6 +697,19 @@ func (s *smp) process() error {
 		h.mu.Unlock()
 		s.finish(smpReasonUnspecified)
 	}
+	h.pollMu.Unlock()
+
+	return s.computeDHKey()
+}
+
+// computeDHKey is not inlined, so that process uses less stack when it waits
+// for random bytes.
+//
+//go:noinline
+func (s *smp) computeDHKey() error {
+	h := s.h
+
+	h.pollMu.Lock()
 	need := s.dhState == dhKeyNeeded
 	gen := s.gen
 	peer := s.peerKey
