@@ -248,11 +248,11 @@ func (c *testCentral) encrypt(status byte) {
 }
 
 // result takes the security events and returns the pairing result.
-func (c *testCentral) result() SecurityEvent {
+func (c *testCentral) result() *SecurityEvent {
 	c.t.Helper()
 	for {
-		ev, ok := c.s.HCI.NextSecurityEvent()
-		if !ok {
+		ev := c.s.HCI.NextSecurityEvent()
+		if ev == nil {
 			c.t.Fatal("no pairing result")
 		}
 		if ev.Kind == SecurityPairingComplete {
@@ -332,7 +332,7 @@ func TestSMPLESCJustWorks(t *testing.T) {
 		if !c.s.HCI.Encrypted(c.handle) {
 			t.Error("link is not encrypted")
 		}
-		if ev := c.result(); ev.Reason != 0 || !ev.Bonded || ev.Handle != c.handle {
+		if ev := c.result(); ev.Reason != 0 || !ev.IsBonded() || ev.Handle != c.handle {
 			t.Fatalf("result = %+v; want a bond", ev)
 		}
 
@@ -412,16 +412,16 @@ func TestSMPLegacyJustWorks(t *testing.T) {
 	ltk := pdus[0][1:]
 	ediv := binary.LittleEndian.Uint16(pdus[1][1:])
 	rnd := [8]byte(pdus[1][3:])
-	if ev := c.result(); ev.Reason != 0 || !ev.Bonded {
+	if ev := c.result(); ev.Reason != 0 || !ev.IsBonded() {
 		t.Fatalf("result = %+v; want a bond", ev)
 	}
 
 	c.expectLTK(c.ltkRequest(c.handle, ediv, rnd), ltk)
 	c.expectNegativeReply(c.ltkRequest(c.handle, ediv+1, rnd))
 
-	b, ok := c.s.HCI.Bond()
-	if !ok || b.Address != testPeerAddress || !bytes.Equal(b.LTK[:], ltk) {
-		t.Errorf("Bond = %+v, %v", b, ok)
+	b := c.s.HCI.Bond()
+	if b == nil || b.Address != testPeerAddress || !bytes.Equal(b.LTK[:], ltk) {
+		t.Errorf("Bond = %+v", b)
 	}
 	c.s.HCI.RemoveBond()
 	c.expectNegativeReply(c.ltkRequest(c.handle, ediv, rnd))
@@ -454,10 +454,10 @@ func TestSMPLegacyWithoutBond(t *testing.T) {
 	c.encrypt(0)
 	pdus, _ := c.sent()
 	c.expect(pdus)
-	if ev := c.result(); ev.Reason != 0 || ev.Bonded {
+	if ev := c.result(); ev.Reason != 0 || ev.IsBonded() {
 		t.Fatalf("result = %+v; want success without a bond", ev)
 	}
-	if _, ok := c.s.HCI.Bond(); ok {
+	if c.s.HCI.Bond() != nil {
 		t.Error("stored a bond")
 	}
 }
@@ -545,6 +545,25 @@ func TestSMPTimeout(t *testing.T) {
 	}
 }
 
+func TestSMPTimeoutBlocksLink(t *testing.T) {
+	c := newPairingStack(t, true, true)
+	c.pair(smpAuthBonding|smpAuthSC, 0)
+	c.s.HCI.smp.(*smp).last = time.Now().Add(-smpTimeout - time.Second)
+	if err := c.s.HCI.ProcessSecurity(); err != nil {
+		t.Fatal(err)
+	}
+
+	c.expect(c.send(smpPairingRequest, 3, 0, 1, 16, 0, 0))
+	if err := c.s.HCI.RequestPairing(c.handle); err != errPairingTimedOut {
+		t.Errorf("RequestPairing after a timeout = %v; want errPairingTimedOut", err)
+	}
+
+	// A new link with the same handle can pair.
+	c.poll(event(EventDisconnComplete, 0x00, byte(c.handle), byte(c.handle>>8), ReasonRemoteUserTerminated))
+	c.connect(c.handle, 0x01)
+	c.pair(smpAuthBonding|smpAuthSC, 0)
+}
+
 func TestSMPEncryptionFails(t *testing.T) {
 	c, _ := lescUntilDHKeyCheck(t, false)
 	c.ltkRequest(c.handle, 0, [8]byte{})
@@ -555,7 +574,7 @@ func TestSMPEncryptionFails(t *testing.T) {
 	if ev := c.result(); ev.Reason != smpReasonUnspecified {
 		t.Errorf("result = %+v", ev)
 	}
-	if _, ok := c.s.HCI.Bond(); ok {
+	if c.s.HCI.Bond() != nil {
 		t.Error("stored a bond")
 	}
 }
