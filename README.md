@@ -130,6 +130,7 @@ On Nordic SoftDevices and HCI boards, `Adapter.EnablePairing` lets a central pai
 
 - Nordic SoftDevices support Just Works, passkey and numeric comparison. The bond is kept in flash.
 - HCI boards (NINA-FW, CYW43439, espradio) support Just Works only, with LE Secure Connections or legacy pairing. The adapter keeps one bond in RAM, so a central must pair again after a reset.
+- LE Secure Connections on HCI needs a 4 KB stack. The `arduino-nano33`, `pyportal`, `metro-m4-airlift` and `matrixportal-m4` targets have 2 KB by default, so build with `-stack-size=4KB`.
 
 ## Bluetooth Classic
 
