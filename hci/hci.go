@@ -196,16 +196,17 @@ const (
 
 // aclConn is the ACL state of one connection.
 type aclConn struct {
-	handle     uint16
-	pending    uint16
-	dataLength DataLength
-	bredr      bool
-	role       uint8
-	peerType   uint8
-	peer       [6]byte
-	encrypted  bool
-	rxLen      int
-	rx         [4 + MaxRxPayload]byte
+	handle      uint16
+	pending     uint16
+	dataLength  DataLength
+	bredr       bool
+	role        uint8
+	peerType    uint8
+	peer        [6]byte
+	encrypted   bool
+	smpTimedOut bool
+	rxLen       int
+	rx          [4 + MaxRxPayload]byte
 }
 
 type HCI struct {
@@ -754,6 +755,7 @@ func (h *HCI) addConnType(handle uint16, bredr bool) bool {
 	c.pending = 0
 	c.bredr = bredr
 	c.encrypted = false
+	c.smpTimedOut = false
 	c.dataLength = DataLength{
 		MaxTxOctets: minDataLengthOctets,
 		MaxTxTime:   minDataLengthTime,

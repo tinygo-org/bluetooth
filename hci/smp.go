@@ -79,6 +79,7 @@ const (
 var (
 	errPairingDisabled = errors.New("bluetooth: pairing is not enabled")
 	errNoRandom        = errors.New("bluetooth: no random bytes")
+	errPairingTimedOut = errors.New("bluetooth: pairing timed out on this connection")
 )
 
 // Bond is the key of one bonded peer. LTK and Rand are in the order of the
@@ -104,11 +105,27 @@ const (
 
 // SecurityEvent is a pairing result or an encryption change.
 type SecurityEvent struct {
-	Handle    uint16
-	Kind      uint8
-	Reason    uint8
-	Encrypted bool
-	Bonded    bool
+	Handle uint16
+	Kind   uint8
+	Reason uint8
+	flags  uint8
+}
+
+// The flags of SecurityEvent.
+const (
+	securityEncrypted = 1 << iota
+	securityBonded
+)
+
+// IsEncrypted reports whether the link is encrypted after a
+// SecurityEncryptionChange.
+func (ev *SecurityEvent) IsEncrypted() bool {
+	return ev.flags&securityEncrypted != 0
+}
+
+// IsBonded reports whether a SecurityPairingComplete made a bond.
+func (ev *SecurityEvent) IsBonded() bool {
+	return ev.flags&securityBonded != 0
 }
 
 const securityEventQueueLen = 4
@@ -122,8 +139,8 @@ type smpHandler interface {
 	disconnected(handle uint16)
 	process() error
 	securityRequest(handle uint16) error
-	bond() (Bond, bool)
-	setBond(b Bond, ok bool)
+	bond() *Bond
+	setBond(b *Bond)
 }
 
 // EnablePairing makes this device answer Just Works pairing as peripheral.
@@ -161,7 +178,9 @@ func (h *HCI) enablePairing(lesc, bonding bool, rnd io.Reader) error {
 
 	h.pollMu.Lock()
 	if h.smp != nil {
-		s.bnd, s.hasBond = h.smp.bond()
+		if b := h.smp.bond(); b != nil {
+			s.bnd, s.hasBond = *b, true
+		}
 	}
 	h.smp = s
 	h.pollMu.Unlock()
@@ -198,16 +217,22 @@ func (h *HCI) RequestPairing(handle uint16) error {
 	return s.securityRequest(handle)
 }
 
-// Bond returns the key of the bonded peer.
-func (h *HCI) Bond() (Bond, bool) {
+// Bond returns a copy of the key of the bonded peer, or nil if there is none.
+func (h *HCI) Bond() *Bond {
 	h.pollMu.Lock()
 	defer h.pollMu.Unlock()
 
 	if h.smp == nil {
-		return Bond{}, false
+		return nil
 	}
 
-	return h.smp.bond()
+	b := h.smp.bond()
+	if b == nil {
+		return nil
+	}
+	c := *b
+
+	return &c
 }
 
 // SetBond stores the key of a bonded peer, such as one read from flash.
@@ -219,7 +244,7 @@ func (h *HCI) SetBond(b Bond) error {
 		return errPairingDisabled
 	}
 
-	h.smp.setBond(b, true)
+	h.smp.setBond(&b)
 
 	return nil
 }
@@ -230,7 +255,7 @@ func (h *HCI) RemoveBond() {
 	defer h.pollMu.Unlock()
 
 	if h.smp != nil {
-		h.smp.setBond(Bond{}, false)
+		h.smp.setBond(nil)
 	}
 }
 
@@ -244,21 +269,21 @@ func (h *HCI) Encrypted(handle uint16) bool {
 	return c != nil && c.encrypted
 }
 
-// NextSecurityEvent takes the oldest queued security event. It returns false
+// NextSecurityEvent takes the oldest queued security event. It returns nil
 // when the queue is empty.
-func (h *HCI) NextSecurityEvent() (SecurityEvent, bool) {
+func (h *HCI) NextSecurityEvent() *SecurityEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if h.secEventLen == 0 {
-		return SecurityEvent{}, false
+		return nil
 	}
 
 	ev := h.secEvents[h.secEventHead]
 	h.secEventHead = (h.secEventHead + 1) % securityEventQueueLen
 	h.secEventLen--
 
-	return ev, true
+	return &ev
 }
 
 func (h *HCI) queueSecurityEvent(ev SecurityEvent) {
@@ -322,7 +347,11 @@ func (h *HCI) handleEncryptionChange(status uint8, handle uint16, on bool) error
 	}
 	h.mu.Unlock()
 
-	h.queueSecurityEvent(SecurityEvent{Handle: handle, Kind: SecurityEncryptionChange, Reason: status, Encrypted: on})
+	ev := SecurityEvent{Handle: handle, Kind: SecurityEncryptionChange, Reason: status}
+	if on {
+		ev.flags |= securityEncrypted
+	}
+	h.queueSecurityEvent(ev)
 
 	if h.smp != nil {
 		return h.smp.encrypted(handle, status, on)
@@ -387,12 +416,21 @@ type smp struct {
 	ltk [16]byte
 }
 
-func (s *smp) bond() (Bond, bool) {
-	return s.bnd, s.hasBond
+func (s *smp) bond() *Bond {
+	if !s.hasBond {
+		return nil
+	}
+
+	return &s.bnd
 }
 
-func (s *smp) setBond(b Bond, ok bool) {
-	s.bnd, s.hasBond = b, ok
+// setBond stores a copy of b, or forgets the bond if b is nil.
+func (s *smp) setBond(b *Bond) {
+	if b == nil {
+		s.bnd, s.hasBond = Bond{}, false
+	} else {
+		s.bnd, s.hasBond = *b, true
+	}
 }
 
 func (s *smp) send(pdu []byte) error {
@@ -412,12 +450,11 @@ func (s *smp) finish(reason uint8) {
 		return
 	}
 
-	s.h.queueSecurityEvent(SecurityEvent{
-		Handle: s.handle,
-		Kind:   SecurityPairingComplete,
-		Reason: reason,
-		Bonded: reason == 0 && s.bondNow,
-	})
+	ev := SecurityEvent{Handle: s.handle, Kind: SecurityPairingComplete, Reason: reason}
+	if reason == 0 && s.bondNow {
+		ev.flags |= securityBonded
+	}
+	s.h.queueSecurityEvent(ev)
 
 	s.phase = smpIdle
 	s.dhState = dhKeyNone
@@ -430,7 +467,22 @@ func (s *smp) finish(reason uint8) {
 	s.crypto.zeroize()
 }
 
+// timedOut reports whether a pairing timed out on a link. Such a link takes no
+// more SMP PDUs. See Core v5.4 Vol 3 Part H section 3.4.
+func (s *smp) timedOut(handle uint16) bool {
+	s.h.mu.Lock()
+	defer s.h.mu.Unlock()
+
+	c := s.h.findConn(handle)
+
+	return c != nil && c.smpTimedOut
+}
+
 func (s *smp) handlePDU(handle uint16, buf []byte) error {
+	if s.timedOut(handle) {
+		return nil
+	}
+
 	code := buf[0]
 
 	if s.phase == smpIdle || handle != s.handle {
@@ -638,6 +690,11 @@ func (s *smp) process() error {
 	if s.phase != smpIdle && time.Since(s.last) > smpTimeout {
 		// No SMP PDU may follow a timeout. See Core v5.4 Vol 3 Part H
 		// section 3.4.
+		h.mu.Lock()
+		if c := h.findConn(s.handle); c != nil {
+			c.smpTimedOut = true
+		}
+		h.mu.Unlock()
 		s.finish(smpReasonUnspecified)
 	}
 	need := s.dhState == dhKeyNeeded
@@ -772,7 +829,7 @@ func (s *smp) encrypted(handle uint16, status uint8, on bool) error {
 			return err
 		}
 
-		s.setBond(b, true)
+		s.setBond(&b)
 	}
 
 	s.finish(0)
@@ -817,6 +874,10 @@ func (s *smp) disconnected(handle uint16) {
 }
 
 func (s *smp) securityRequest(handle uint16) error {
+	if s.timedOut(handle) {
+		return errPairingTimedOut
+	}
+
 	auth := uint8(0)
 	if s.bonding {
 		auth |= smpAuthBonding
