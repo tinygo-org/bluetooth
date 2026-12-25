@@ -52,6 +52,7 @@ func handleEvent() {
 			device := Device{
 				Address:          Address{makeMACAddress(connectEvent.peer_addr)},
 				connectionHandle: gapEvent.conn_handle,
+				role:             RolePeripheral,
 			}
 			DefaultAdapter.connectHandler(device, ConnectionState{Connected: true})
 		case C.BLE_GAP_EVT_DISCONNECTED:
@@ -67,6 +68,7 @@ func handleEvent() {
 			currentConnection.handle.Reg = C.BLE_CONN_HANDLE_INVALID
 			device := Device{
 				connectionHandle: gapEvent.conn_handle,
+				role:             RolePeripheral,
 			}
 			reason := gapEvent.params.unionfield_disconnected().reason
 			DefaultAdapter.connectHandler(device, ConnectionState{Err: disconnectError(uint8(reason))})

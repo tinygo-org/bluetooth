@@ -434,7 +434,7 @@ func securityWorker() {
 			continue
 		}
 		connHandle := secEventConn.Get()
-		device := Device{connectionHandle: connHandle}
+		device := Device{connectionHandle: connHandle, role: RolePeripheral}
 		switch {
 		case flags&flagSecParamsRequest != 0:
 			secClearFlag(flagSecParamsRequest)

@@ -305,7 +305,7 @@ type deviceInternal struct {
 	adapter *Adapter
 	handle  uint16
 	mtu     uint16
-	central bool // this device made the connection
+	role    Role
 
 	notificationRegistrations []notificationRegistration
 }
@@ -330,6 +330,15 @@ func (d Device) SetDataLength(txOctets, txTime uint16) error {
 	}
 
 	return d.adapter.hci.LESetDataLength(d.handle, txOctets, txTime)
+}
+
+// Role returns the role of the local device in this connection.
+func (d Device) Role() Role {
+	if d.deviceInternal == nil {
+		return RoleUnknown
+	}
+
+	return d.role
 }
 
 func (d Device) Connected() (bool, error) {
@@ -380,10 +389,11 @@ type Advertisement struct {
 	scanResponseData   rawAdvertisementPayload
 	genericServiceInit bool
 
-	// mu guards advertising, which is true from Start until Stop, also while a
-	// connection pauses the advertisement.
-	mu          sync.Mutex
-	advertising bool
+	// mu guards the fields below. advertising is true from Start until Stop,
+	// also while a connection pauses the advertisement.
+	mu              sync.Mutex
+	advertising     bool
+	keepAdvertising bool
 }
 
 // DefaultAdvertisement returns the default advertisement instance but does not
@@ -408,6 +418,7 @@ func (a *Advertisement) Configure(options AdvertisementOptions) error {
 	// change without a stop. See Core v5.4 Vol 4 Part E sections 7.8.7 and 7.8.8.
 	a.mu.Lock()
 	advertising := a.advertising
+	a.keepAdvertising = options.KeepAdvertising
 	a.mu.Unlock()
 	if advertising {
 		if err := a.adapter.hci.LESetAdvertisingData(advData.Bytes()); err != nil {
@@ -477,14 +488,14 @@ func (a *Advertisement) Start() error {
 	return nil
 }
 
-// resume continues an advertisement that a connection paused. It does nothing
-// when the advertisement is not started. It does not wait for the controller,
-// so the event loop can call it.
-func (a *Advertisement) resume() error {
+// connectionChanged continues an advertisement that a connection paused. It
+// does nothing when the advertisement is not started. It does not wait for the
+// controller, so the event loop can call it.
+func (a *Advertisement) connectionChanged(room, connected bool, role Role) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if !a.advertising {
+	if !a.advertising || !resumeAdvertising(a.keepAdvertising, room, connected, role) {
 		return nil
 	}
 

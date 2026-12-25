@@ -78,6 +78,11 @@ type AdvertisementOptions struct {
 	// ScanResponse is sent in reply to an active scan. Platforms that do not
 	// support it ignore it.
 	ScanResponse AdvertisementFields
+
+	// KeepAdvertising starts the advertisement again after a central
+	// connects, while there is room for more connections. Platforms that do
+	// not support it ignore it.
+	KeepAdvertising bool
 }
 
 // Manufacturer data that's part of an advertisement packet.
@@ -132,6 +137,18 @@ type GAPDevice interface {
 	Connected() (bool, error)
 	Disconnect() error
 }
+
+// Role is the role of the local device in a connection.
+type Role uint8
+
+const (
+	// RoleUnknown means that the platform does not report the role.
+	RoleUnknown Role = iota
+	// RoleCentral means that this device made the connection.
+	RoleCentral
+	// RolePeripheral means that the other device made the connection.
+	RolePeripheral
+)
 
 // ScanResult contains information from when an advertisement packet was
 // received. It is passed as a parameter to the callback of the Scan method.
@@ -540,6 +557,18 @@ func buildHCIPayloads(options AdvertisementOptions, adv, rsp *rawAdvertisementPa
 		return errScanResponseTooBig
 	}
 	return nil
+}
+
+// resumeAdvertising reports whether an HCI adapter must enable a started
+// advertisement again after a device connected or disconnected. The controller
+// stops advertising when a central connects to it. See Core v5.4 Vol 4 Part E
+// section 7.8.9.
+func resumeAdvertising(keep, room, connected bool, role Role) bool {
+	if keep {
+		return room
+	}
+
+	return !connected && role != RoleCentral
 }
 
 // addAppearance adds an Appearance field to the advertisement buffer. It

@@ -14,4 +14,10 @@ type Device struct {
 	Address Address
 
 	connectionHandle C.uint16_t
+	role             Role
+}
+
+// Role returns the role of the local device in this connection.
+func (d Device) Role() Role {
+	return d.role
 }

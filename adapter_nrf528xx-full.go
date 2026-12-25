@@ -32,12 +32,14 @@ func handleEvent() {
 			}
 			switch connectEvent.role {
 			case C.BLE_GAP_ROLE_PERIPH:
+				device.role = RolePeripheral
 				if debug {
 					println("evt: connected in peripheral role")
 				}
 				currentConnection.handle.Reg = uint16(gapEvent.conn_handle)
 				DefaultAdapter.connectHandler(device, ConnectionState{Connected: true})
 			case C.BLE_GAP_ROLE_CENTRAL:
+				device.role = RoleCentral
 				if debug {
 					println("evt: connected in central role")
 				}
@@ -54,6 +56,11 @@ func handleEvent() {
 				println("evt: disconnected, reason", gapEvent.params.unionfield_disconnected().reason)
 			}
 			secOnDisconnect(gapEvent.conn_handle)
+			// Only a peripheral connection sets currentConnection.
+			role := RoleCentral
+			if currentConnection.handle.Reg == uint16(gapEvent.conn_handle) {
+				role = RolePeripheral
+			}
 			// Clean up state for this connection.
 			for i, cb := range gattcNotificationCallbacks {
 				if uint16(cb.connectionHandle) == currentConnection.handle.Reg {
@@ -75,6 +82,7 @@ func handleEvent() {
 			}
 			device := Device{
 				connectionHandle: gapEvent.conn_handle,
+				role:             role,
 			}
 			reason := gapEvent.params.unionfield_disconnected().reason
 			DefaultAdapter.connectHandler(device, ConnectionState{Err: disconnectError(uint8(reason))})
