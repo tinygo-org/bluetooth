@@ -26,7 +26,8 @@ type CharacteristicConfig struct {
 	// and write the characteristic value. The zero value (SecurityOpen)
 	// requires no pairing. They are supported on Nordic SoftDevices and HCI
 	// boards; other backends ignore them. HCI boards pair with Just Works
-	// only, so a level above SecurityEncrypted always fails there.
+	// only, so a level above SecurityEncrypted always fails there. They also
+	// send notifications only on a link that meets ReadSecurity.
 	ReadSecurity  SecurityLevel
 	WriteSecurity SecurityLevel
 
