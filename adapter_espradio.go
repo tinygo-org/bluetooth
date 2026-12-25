@@ -10,8 +10,6 @@ import (
 	"tinygo.org/x/bluetooth/hci"
 )
 
-const maxConnections = 1
-
 // Adapter represents the BLE adapter on the ESP32 via espradio VHCI transport.
 type Adapter struct {
 	hciAdapter
@@ -26,7 +24,7 @@ var DefaultAdapter = &Adapter{
 		connectHandler: func(device Device, state ConnectionState) {
 			return
 		},
-		connectedDevices: make([]Device, 0, maxConnections),
+		connectedDevices: make([]Device, 0, hci.MaxConnections),
 	},
 }
 

@@ -8,8 +8,6 @@ import (
 	"tinygo.org/x/bluetooth/hci"
 )
 
-const maxConnections = 1
-
 var _ BLEAdapter = (*Adapter)(nil)
 
 // Adapter represents a "plain" UART connection to the HCI controller.
@@ -31,7 +29,7 @@ var DefaultAdapter = &Adapter{
 		connectHandler: func(device Device, state ConnectionState) {
 			return
 		},
-		connectedDevices: make([]Device, 0, maxConnections),
+		connectedDevices: make([]Device, 0, hci.MaxConnections),
 	},
 }
 

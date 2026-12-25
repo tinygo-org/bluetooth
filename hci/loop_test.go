@@ -412,3 +412,23 @@ func TestATTRequestsWhileConnectionsChange(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestConnectionEventsDoNotChangeAdvertising(t *testing.T) {
+	// Only the caller knows if it wants to advertise.
+	_, f, err := pollOnce(t,
+		connComplete(0, 0x0040, 0x00),
+		connComplete(0, 0x0041, 0x01),
+		event(EventDisconnComplete, 0x00, 0x40, 0x00, ReasonRemoteUserTerminated),
+		event(EventDisconnComplete, 0x00, 0x41, 0x00, ReasonRemoteUserTerminated),
+	)
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+
+	enable := []byte{PacketCommand, 0x0a, 0x20}
+	for _, pkt := range f.tx {
+		if bytes.HasPrefix(pkt, enable) {
+			t.Errorf("sent LE Set Advertise Enable % x", pkt)
+		}
+	}
+}

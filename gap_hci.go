@@ -5,6 +5,7 @@ package bluetooth
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"tinygo.org/x/bluetooth/hci"
@@ -304,6 +305,7 @@ type deviceInternal struct {
 	adapter *Adapter
 	handle  uint16
 	mtu     uint16
+	central bool // this device made the connection
 
 	notificationRegistrations []notificationRegistration
 }
@@ -376,8 +378,12 @@ type Advertisement struct {
 	interval           uint16
 	advData            rawAdvertisementPayload
 	scanResponseData   rawAdvertisementPayload
-	advertising        bool
 	genericServiceInit bool
+
+	// mu guards advertising, which is true from Start until Stop, also while a
+	// connection pauses the advertisement.
+	mu          sync.Mutex
+	advertising bool
 }
 
 // DefaultAdvertisement returns the default advertisement instance but does not
@@ -400,7 +406,10 @@ func (a *Advertisement) Configure(options AdvertisementOptions) error {
 
 	// The controller uses new data in the next advertising events, so it can
 	// change without a stop. See Core v5.4 Vol 4 Part E sections 7.8.7 and 7.8.8.
-	if a.advertising {
+	a.mu.Lock()
+	advertising := a.advertising
+	a.mu.Unlock()
+	if advertising {
 		if err := a.adapter.hci.LESetAdvertisingData(advData.Bytes()); err != nil {
 			return err
 		}
@@ -457,6 +466,9 @@ func (a *Advertisement) Start() error {
 		return err
 	}
 
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	if err := a.adapter.hci.LESetAdvertiseEnable(true); err != nil {
 		return err
 	}
@@ -465,13 +477,29 @@ func (a *Advertisement) Start() error {
 	return nil
 }
 
+// resume continues an advertisement that a connection paused. It does nothing
+// when the advertisement is not started. It does not wait for the controller,
+// so the event loop can call it.
+func (a *Advertisement) resume() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if !a.advertising {
+		return nil
+	}
+
+	return a.adapter.hci.LESetAdvertiseEnable(true)
+}
+
 // Stop advertisement. May only be called after it has been started.
 func (a *Advertisement) Stop() error {
+	a.mu.Lock()
+	a.advertising = false
 	err := a.adapter.hci.LESetAdvertiseEnable(false)
+	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	a.advertising = false
 
 	a.adapter.att.ClearLocalData()
 	return nil

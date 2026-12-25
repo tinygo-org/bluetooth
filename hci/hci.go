@@ -1529,7 +1529,7 @@ func (h *HCI) handleEventData(buf []byte) error {
 		}
 		h.queueConnectionEvent(ev)
 
-		return h.LESetAdvertiseEnable(true)
+		return nil
 
 	case EventEncryptionChange:
 		if debug {
@@ -1706,11 +1706,8 @@ func (h *HCI) handleEventData(buf []byte) error {
 			if ev.Status != 0 {
 				return nil
 			}
-			if err := h.l2cap.addConnection(ev.Handle, ev.Role, ev.Interval, ev.Timeout); err != nil {
-				return err
-			}
 
-			return h.LESetAdvertiseEnable(false)
+			return h.l2cap.addConnection(ev.Handle, ev.Role, ev.Interval, ev.Timeout)
 
 		case LEMetaAdvertisingReport:
 			// Validate the whole report before the handler runs, so a
