@@ -565,6 +565,8 @@ func (a *ATT) sendReq(handle uint16, data []byte) error {
 	return nil
 }
 
+// SendNotification sends a value to each connection with the link security
+// needed to read it.
 func (a *ATT) SendNotification(handle uint16, data []byte) error {
 	if debug {
 		println("att.sendNotifications:", handle, "data:", hex.EncodeToString(data))
@@ -584,7 +586,17 @@ func (a *ATT) SendNotification(handle uint16, data []byte) error {
 	count := copy(conns[:], a.connections)
 	a.mu.Unlock()
 
+	level := uint8(SecurityOpen)
+	if attr := a.findAttribute(handle); attr != nil {
+		level = attr.readSecurity
+	}
+
 	for _, connection := range conns[:count] {
+		// Not securityError, since the caller may not be the poller.
+		if level >= SecurityAuthenticated || level == SecurityEncrypted && !a.hci.Encrypted(connection) {
+			continue
+		}
+
 		if debug {
 			println("att.sendNotifications: sending to", connection)
 		}

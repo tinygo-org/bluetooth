@@ -95,3 +95,42 @@ func TestATTWriteSecurity(t *testing.T) {
 		t.Errorf("handler got %d writes on an encrypted link; want 2", *writes)
 	}
 }
+
+func TestATTNotificationSecurity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		level     uint8
+		encrypted bool
+		want      bool
+	}{
+		{"open", SecurityOpen, false, true},
+		{"open on an encrypted link", SecurityOpen, true, true},
+		{"not encrypted", SecurityEncrypted, false, false},
+		{"encrypted", SecurityEncrypted, true, true},
+		{"authenticated", SecurityAuthenticated, false, false},
+		{"authenticated on an encrypted link", SecurityAuthenticated, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPairingStack(t, false, true)
+			val, _ := securedCharacteristic(c, tc.level, SecurityOpen)
+			if tc.encrypted {
+				c.encrypt(0)
+			}
+			c.f.tx = nil
+
+			if err := c.s.ATT.SendNotification(val, []byte{42}); err != nil {
+				t.Fatalf("SendNotification: %v", err)
+			}
+			if got := len(c.f.tx) != 0; got != tc.want {
+				t.Fatalf("sent = %v; want %v", got, tc.want)
+			}
+			if !tc.want {
+				return
+			}
+			want := []byte{OpHandleNotify, byte(val), byte(val >> 8), 42}
+			if got := sentPDU(t, c.f, 0); !bytes.Equal(got, want) {
+				t.Errorf("sent %x; want %x", got, want)
+			}
+		})
+	}
+}
