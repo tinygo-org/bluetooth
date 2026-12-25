@@ -183,6 +183,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 			requestMTU(connectionHandle)
 			return Device{
 				connectionHandle: connectionHandle,
+				role:             RoleCentral,
 			}, nil
 		} else if state == 3 {
 			// Timeout while connecting.

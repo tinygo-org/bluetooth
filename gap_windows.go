@@ -710,6 +710,12 @@ func (d Device) Disconnect() error {
 	return nil
 }
 
+// Role returns the role of the local device in this connection. It is always
+// the central, because a Device only comes from Connect.
+func (d Device) Role() Role {
+	return RoleCentral
+}
+
 // Connected returns whether the device is currently connected.
 func (d Device) Connected() (bool, error) {
 	if d.device == nil {

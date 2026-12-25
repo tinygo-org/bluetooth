@@ -194,7 +194,9 @@ func (a *Adapter) handleConnectionEvents() {
 		d := a.newDevice(Address{
 			NewMACAddress(makeAddress(ev.Address), ev.AddressType == GAPAddressTypeRandomStatic),
 		}, ev.Handle)
+		d.role = RolePeripheral
 		a.addConnection(d)
+		a.updateAdvertising(true, d.Role())
 
 		a.queueCallback(d, ConnectionState{Connected: true})
 	}
@@ -242,7 +244,7 @@ func (a *Adapter) completeConnect(ev *hci.ConnectionComplete) (Device, bool) {
 	}
 
 	att.device = a.newDevice(att.address, ev.Handle)
-	att.device.central = true
+	att.device.role = RoleCentral
 	a.addConnection(att.device)
 
 	return att.device, true
@@ -264,15 +266,21 @@ func (a *Adapter) handleDisconnection(handle uint16, reason uint8) {
 	}
 	a.removeConnection(d)
 
-	// The controller stops advertising when a central connects to it. See
-	// Core v5.4 Vol 4 Part E section 7.8.9.
-	if !d.central {
-		if err := defaultAdvertisement.resume(); err != nil && debug {
-			println("could not resume advertising:", err.Error())
-		}
-	}
+	a.updateAdvertising(false, d.Role())
 
 	a.queueCallback(d, ConnectionState{Err: disconnectError(reason)})
+}
+
+// updateAdvertising continues the advertisement after a connection change, if
+// the app wants that.
+func (a *hciAdapter) updateAdvertising(connected bool, role Role) {
+	a.devicesMu.Lock()
+	room := len(a.connectedDevices) < hci.MaxConnections
+	a.devicesMu.Unlock()
+
+	if err := defaultAdvertisement.connectionChanged(room, connected, role); err != nil && debug {
+		println("could not resume advertising:", err.Error())
+	}
 }
 
 func (a *hciAdapter) Address() (MACAddress, error) {

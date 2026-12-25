@@ -439,6 +439,7 @@ type Device struct {
 
 	device  dbus.BusObject // bluez device interface
 	adapter *Adapter       // the adapter that was used to form this device connection
+	role    Role
 }
 
 // ConnectWithContext starts a connection attempt to the given peripheral device
@@ -458,6 +459,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		Address: address,
 		device:  a.bus.Object("org.bluez", devicePath),
 		adapter: a,
+		role:    RoleCentral,
 	}
 
 	// Already start watching for property changes. We do this before reading
@@ -547,6 +549,12 @@ func (d Device) Disconnect() error {
 	// we don't call our cancel function here, instead we wait for the
 	// property change in `watchForConnect` and cancel things then
 	return d.device.Call("org.bluez.Device1.Disconnect", 0).Err
+}
+
+// Role returns the role of the local device in this connection. BlueZ does not
+// report it, so it is RoleUnknown for a device that did not come from Connect.
+func (d Device) Role() Role {
+	return d.role
 }
 
 // Connected returns whether the device is currently connected.

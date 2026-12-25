@@ -487,3 +487,25 @@ func TestConnectionParamsWithDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeAdvertising(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		keep, room, connected bool
+		role                  Role
+		want                  bool
+	}{
+		{"central connects", false, true, true, RolePeripheral, false},
+		{"central leaves", false, true, false, RolePeripheral, true},
+		{"refused central leaves", false, true, false, RoleUnknown, true},
+		{"peripheral leaves", false, true, false, RoleCentral, false},
+		{"keep, central connects", true, true, true, RolePeripheral, true},
+		{"keep, central takes the last slot", true, false, true, RolePeripheral, false},
+		{"keep, refused central leaves a full table", true, false, false, RoleUnknown, false},
+		{"keep, peripheral leaves a full table", true, true, false, RoleCentral, true},
+	} {
+		if got := resumeAdvertising(tc.keep, tc.room, tc.connected, tc.role); got != tc.want {
+			t.Errorf("%s: got %v; want %v", tc.name, got, tc.want)
+		}
+	}
+}
