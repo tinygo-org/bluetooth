@@ -242,6 +242,7 @@ func (a *Adapter) completeConnect(ev *hci.ConnectionComplete) (Device, bool) {
 	}
 
 	att.device = a.newDevice(att.address, ev.Handle)
+	att.device.central = true
 	a.addConnection(att.device)
 
 	return att.device, true
@@ -262,6 +263,14 @@ func (a *Adapter) handleDisconnection(handle uint16, reason uint8) {
 		}
 	}
 	a.removeConnection(d)
+
+	// The controller stops advertising when a central connects to it. See
+	// Core v5.4 Vol 4 Part E section 7.8.9.
+	if !d.central {
+		if err := defaultAdvertisement.resume(); err != nil && debug {
+			println("could not resume advertising:", err.Error())
+		}
+	}
 
 	a.queueCallback(d, ConnectionState{Err: disconnectError(reason)})
 }
