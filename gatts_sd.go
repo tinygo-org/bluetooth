@@ -128,7 +128,7 @@ func (a *Adapter) AddService(service *Service) error {
 				return Error(errCode)
 			}
 		}
-		if char.Flags.Write() && char.WriteEvent != nil {
+		if (char.Flags.Write() || char.Flags.WriteWithoutResponse()) && char.WriteEvent != nil {
 			handlers := append(a.charWriteHandlers, charWriteHandler{
 				handle:   handles.value_handle,
 				callback: char.WriteEvent,
