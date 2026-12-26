@@ -110,9 +110,15 @@ smoketest-tinygo:
 	@md5sum test.bin
 	$(TINYGO) build -o test.bin -size=short -target=esp32-mini32	./examples/discover
 	@md5sum test.bin
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi	./examples/advertisement
+	@md5sum test.bin
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi	./examples/discover
+	@md5sum test.bin
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+	@md5sum test.bin
 
 smoketest-hci:
-	# Test the four HCI transports, for a faster loop than the whole matrix.
+	# Test the five HCI transports, for a faster loop than the whole matrix.
 	# ninafw
 	$(TINYGO) build -o test.uf2 -size=short -target=nano-rp2040           ./examples/discover
 	@md5sum test.uf2
@@ -150,11 +156,20 @@ smoketest-hci:
 	@md5sum test.bin
 	$(TINYGO) build -o test.bin -size=short -target=xiao-esp32c3          ./examples/pairing-justworks
 	@md5sum test.bin
+	# arduino-uno-r4-wifi (AT HCI bridge)
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi   ./examples/advertisement
+	@md5sum test.bin
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi   ./examples/discover
+	@md5sum test.bin
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+	@md5sum test.bin
 	# The bledebug build of the hci package is not covered anywhere else.
-	$(TINYGO) build -o test.uf2 -size=short -target=nano-rp2040 -tags=bledebug ./examples/discover
+	$(TINYGO) build -o test.uf2 -size=short -target=nano-rp2040         -tags=bledebug ./examples/discover
 	@md5sum test.uf2
-	$(TINYGO) build -o test.uf2 -size=short -target=pico-w      -tags=bledebug ./examples/discover
+	$(TINYGO) build -o test.uf2 -size=short -target=pico-w              -tags=bledebug ./examples/discover
 	@md5sum test.uf2
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -tags=bledebug ./examples/discover
+	@md5sum test.bin
 
 smoketest-linux:
 	# Test on Linux.
