@@ -112,25 +112,25 @@ func must(action string, err error) {
 
 ## Current support
 
-|                                  | Linux              | macOS              | Windows            | WASM               | Nordic Semi        | ESP32 (NINA-FW)    | CYW43439 (RP2040-W) | ESP32-C3/S3 (espradio) |
-| -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------- | ---------------------- |
-| API used                         | BlueZ              | CoreBluetooth      | WinRT              | WebBluetooth       | SoftDevice         | HCI         	    | HCI                 | HCI                    |
-| Scanning                         | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Connect to peripheral            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Write peripheral characteristics | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Receive notifications            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Advertisement                    | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Local services                   | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+|                                  | Linux              | macOS              | Windows            | WASM               | Nordic Semi        | ESP32 (NINA-FW)    | CYW43439 (RP2040-W) | ESP32-C3/S3 (espradio) | UNO R4 WiFi        |
+| -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------- | ---------------------- | ------------------ |
+| API used                         | BlueZ              | CoreBluetooth      | WinRT              | WebBluetooth       | SoftDevice         | HCI                | HCI                 | HCI                    | HCI (AT bridge)    |
+| Scanning                         | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Connect to peripheral            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Write peripheral characteristics | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Receive notifications            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Advertisement                    | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Local services                   | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
+| Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     | :heavy_check_mark: |
 
 ### Pairing
 
 On Nordic SoftDevices and HCI boards, `Adapter.EnablePairing` lets a central pair with the peripheral. See `examples/pairing-justworks`.
 
 - Nordic SoftDevices support Just Works, passkey and numeric comparison. The bond is kept in flash.
-- HCI boards (NINA-FW, CYW43439, espradio) support Just Works only, with LE Secure Connections or legacy pairing. The adapter keeps one bond in RAM, so a central must pair again after a reset. The bond also keeps the notification subscriptions of the central. A phone that changes its private address is still recognized.
-- LE Secure Connections on HCI needs a 4 KB stack. The `arduino-nano33`, `pyportal`, `metro-m4-airlift` and `matrixportal-m4` targets have 2 KB by default, so build with `-stack-size=4KB`.
+- HCI boards (NINA-FW, CYW43439, espradio, UNO R4 WiFi) support Just Works only, with LE Secure Connections or legacy pairing. The adapter keeps one bond in RAM, so a central must pair again after a reset. The bond also keeps the notification subscriptions of the central. A phone that changes its private address is still recognized.
+- LE Secure Connections on HCI needs a 4 KB stack. The `arduino-nano33`, `arduino-uno-r4-wifi`, `pyportal`, `metro-m4-airlift` and `matrixportal-m4` targets have 2 KB by default, so build with `-stack-size=4KB`.
 - On both, `ReadSecurity` and `WriteSecurity` of a characteristic make the central pair before it can read or write the value. On HCI boards a level above `SecurityEncrypted` always fails, since Just Works keys are not authenticated.
 
 ## Bluetooth Classic
@@ -502,6 +502,28 @@ For example, this command can be used to compile and flash a Pico RP2040-W board
 	tinygo flash -target pico-w ./examples/heartrate
 
 If you want more information about the `cyw43439` support, please see https://github.com/soypat/cyw43439
+
+## Arduino UNO R4 WiFi
+
+Go Bluetooth has bare metal support for the [Arduino UNO R4 WiFi](https://docs.arduino.cc/hardware/uno-r4-wifi/), which uses an onboard ESP32-S3 co-processor running the stock `uno-r4-wifi-usb-bridge` firmware. The Renesas RA4M1 talks to the ESP32-S3 over `machine.UART3` at 115200 baud using the bridge AT HCI commands.
+
+Keep the stock bridge firmware on the ESP32-S3. Do not flash `nina-fw` onto it. The ESP32-S3 supports Bluetooth Low Energy only and has no Bluetooth Classic (BR/EDR).
+
+This support requires [TinyGo](https://tinygo.org/) version 0.45 or later.
+
+Pass `-stack-size=4KB` for GATT server connections, outgoing central connections, and LE Secure Connections pairing. Scanning and advertising work with the default 2 KB stack.
+
+To build and flash the heart rate example:
+
+	tinygo flash -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/heartrate
+
+To build and flash the Just Works pairing example:
+
+	tinygo flash -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+
+Simultaneous WiFi (`tinygo.org/x/drivers/unor4wifi`) and Bluetooth in the same program is not supported yet, because both drivers share the `UART3` AT link to the ESP32-S3.
+
+For more information about the bridge firmware, see https://github.com/arduino/uno-r4-wifi-usb-bridge
 
 ## API stability
 
