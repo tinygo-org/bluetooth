@@ -151,9 +151,13 @@ type CharacteristicHandler struct {
 	WriteValue func(data []byte) (int, error)
 }
 
-// propertyNotify is the Notify bit of the characteristic properties. See Core
-// v5.4 Vol 3 Part G section 3.3.1.1.
-const propertyNotify = 0x10
+// Bits of the characteristic properties. See Core v5.4 Vol 3 Part G section
+// 3.3.1.1.
+const (
+	propertyWriteWithoutResponse = 0x04
+	propertyWrite                = 0x08
+	propertyNotify               = 0x10
+)
 
 // cccdNotify is the Notification bit of the Client Characteristic
 // Configuration. See Core v5.4 Vol 3 Part G section 3.3.3.3.
@@ -1334,7 +1338,7 @@ func (a *ATT) handleWriteReq(handle, attrHandle uint16, data []byte) error {
 		}
 
 		c := a.findCharacteristic(attr.parent)
-		if c != nil && c.handler.WriteValue != nil {
+		if c != nil && c.Properties&propertyWrite != 0 && c.handler.WriteValue != nil {
 			if code := a.securityError(handle, attr.writeSecurity); code != 0 {
 				return a.sendError(handle, OpWriteReq, attrHandle, code)
 			}
@@ -1386,7 +1390,7 @@ func (a *ATT) handleWriteCmd(handle, attrHandle uint16, data []byte) {
 	}
 
 	c := a.findCharacteristic(attr.parent)
-	if c != nil && c.handler.WriteValue != nil {
+	if c != nil && c.Properties&propertyWriteWithoutResponse != 0 && c.handler.WriteValue != nil {
 		c.handler.WriteValue(data)
 	}
 }
