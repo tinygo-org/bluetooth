@@ -450,7 +450,7 @@ func addTestCharacteristic(s *Stack, handler CharacteristicHandler) uint16 {
 		UUIDCharacteristic.UUID(), 0, nil)
 	val := s.ATT.AddLocalAttribute(AttributeTypeCharacteristicValue, chr,
 		ble.New16BitUUID(0x2a19), 0, nil)
-	s.ATT.AddLocalCharacteristic(chr, 0x02, val, ble.New16BitUUID(0x2a19), handler)
+	s.ATT.AddLocalCharacteristic(chr, 0x02|propertyWrite|propertyWriteWithoutResponse, val, ble.New16BitUUID(0x2a19), handler)
 
 	return val
 }

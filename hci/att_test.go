@@ -239,7 +239,7 @@ func TestATTServerWriteRequest(t *testing.T) {
 		ble.New16BitUUID(0x2a19), 0, nil)
 
 	var written []byte
-	s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
+	s.ATT.AddLocalCharacteristic(chr, propertyWrite, val, ble.New16BitUUID(0x2a19),
 		CharacteristicHandler{
 			WriteValue: func(data []byte) (int, error) {
 				written = append([]byte{}, data...)
@@ -273,7 +273,7 @@ func TestATTServerWriteCommand(t *testing.T) {
 		ble.New16BitUUID(0x2a19), 0, nil)
 
 	var written []byte
-	s.ATT.AddLocalCharacteristic(chr, 0, val, ble.New16BitUUID(0x2a19),
+	s.ATT.AddLocalCharacteristic(chr, propertyWriteWithoutResponse, val, ble.New16BitUUID(0x2a19),
 		CharacteristicHandler{
 			WriteValue: func(data []byte) (int, error) {
 				written = append([]byte{}, data...)
@@ -292,6 +292,56 @@ func TestATTServerWriteCommand(t *testing.T) {
 	}
 	if len(f.tx) != sent {
 		t.Errorf("%d packets sent; a write command has no response", len(f.tx)-sent)
+	}
+}
+
+func TestATTServerWriteNeedsTheProperty(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		properties uint8
+		request    bool
+		command    bool
+	}{
+		{"read", 0x02, false, false},
+		{"write without response", propertyWriteWithoutResponse, false, true},
+		{"write", propertyWrite, true, false},
+		{"both", propertyWrite | propertyWriteWithoutResponse, true, true},
+		{"notify", propertyNotify, false, false},
+		{"indicate", 0x20, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newTestATT(t)
+			writes := 0
+			val := addTestCharacteristic(s, CharacteristicHandler{
+				WriteValue: func(data []byte) (int, error) { writes++; return len(data), nil },
+			})
+			s.ATT.localCharacteristics[0].Properties = tc.properties
+
+			if err := s.ATT.handleData(testConnHandle, []byte{OpWriteCmd, byte(val), byte(val >> 8), 0xaa}); err != nil {
+				t.Fatalf("handleData: %v", err)
+			}
+			if got := writes == 1; got != tc.command {
+				t.Errorf("Write Command stored = %v; want %v", got, tc.command)
+			}
+			if len(f.tx) != 0 {
+				t.Errorf("%d packets sent; a write command has no response", len(f.tx))
+			}
+
+			writes = 0
+			if err := s.ATT.handleData(testConnHandle, []byte{OpWriteReq, byte(val), byte(val >> 8), 0xaa}); err != nil {
+				t.Fatalf("handleData: %v", err)
+			}
+			if got := writes == 1; got != tc.request {
+				t.Errorf("Write Request stored = %v; want %v", got, tc.request)
+			}
+			if tc.request {
+				if got := sentPDU(t, f, 0); !bytes.Equal(got, []byte{OpWriteResponse}) {
+					t.Errorf("response = %#v; want a write response", got)
+				}
+			} else {
+				wantError(t, sentPDU(t, f, 0), OpWriteReq, val, ble.ErrAttWriteNotPermitted)
+			}
+		})
 	}
 }
 
