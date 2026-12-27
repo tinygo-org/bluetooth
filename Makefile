@@ -114,7 +114,7 @@ smoketest-tinygo:
 	@md5sum test.bin
 	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi	./examples/discover
 	@md5sum test.bin
-	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=3.25KB ./examples/pairing-justworks
 	@md5sum test.bin
 
 smoketest-hci:
@@ -161,7 +161,7 @@ smoketest-hci:
 	@md5sum test.bin
 	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi   ./examples/discover
 	@md5sum test.bin
-	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+	$(TINYGO) build -o test.bin -size=short -target=arduino-uno-r4-wifi -stack-size=3.25KB ./examples/pairing-justworks
 	@md5sum test.bin
 	# The bledebug build of the hci package is not covered anywhere else.
 	$(TINYGO) build -o test.uf2 -size=short -target=nano-rp2040         -tags=bledebug ./examples/discover

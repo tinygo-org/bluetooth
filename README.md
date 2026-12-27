@@ -130,7 +130,7 @@ On Nordic SoftDevices and HCI boards, `Adapter.EnablePairing` lets a central pai
 
 - Nordic SoftDevices support Just Works, passkey and numeric comparison. The bond is kept in flash.
 - HCI boards (NINA-FW, CYW43439, espradio, UNO R4 WiFi) support Just Works only, with LE Secure Connections or legacy pairing. The adapter keeps one bond in RAM, so a central must pair again after a reset. The bond also keeps the notification subscriptions of the central. A phone that changes its private address is still recognized.
-- LE Secure Connections on HCI needs a 4 KB stack. The `arduino-nano33`, `arduino-uno-r4-wifi`, `pyportal`, `metro-m4-airlift` and `matrixportal-m4` targets have 2 KB by default, so build with `-stack-size=4KB`.
+- LE Secure Connections on HCI needs a 4 KB stack. The `arduino-nano33`, `pyportal`, `metro-m4-airlift` and `matrixportal-m4` targets have 2 KB by default, so build with `-stack-size=4KB`. On `arduino-uno-r4-wifi` use `-stack-size=3.25KB`, see [Arduino UNO R4 WiFi](#arduino-uno-r4-wifi).
 - On both, `ReadSecurity` and `WriteSecurity` of a characteristic make the central pair before it can read or write the value. On HCI boards a level above `SecurityEncrypted` always fails, since Just Works keys are not authenticated.
 
 ## Bluetooth Classic
@@ -509,17 +509,19 @@ Go Bluetooth has bare metal support for the [Arduino UNO R4 WiFi](https://docs.a
 
 Keep the stock bridge firmware on the ESP32-S3. Do not flash `nina-fw` onto it. The ESP32-S3 supports Bluetooth Low Energy only and has no Bluetooth Classic (BR/EDR).
 
-This support requires [TinyGo](https://tinygo.org/) version 0.45 or later.
+This support requires [TinyGo](https://tinygo.org/) version 0.45 or later and bridge firmware 0.2.0 or later. It was tested with bridge firmware 0.6.1. Some boards ship with 0.1.0, which has no HCI commands, and `Enable` then fails. To update the bridge firmware, see [Update your board](https://github.com/arduino/uno-r4-wifi-usb-bridge#update-your-board).
 
-Pass `-stack-size=4KB` for GATT server connections, outgoing central connections, and LE Secure Connections pairing. Scanning and advertising work with the default 2 KB stack.
+Flashing needs the Arduino fork of [bossac](https://github.com/arduino/BOSSA), which the Arduino UNO R4 Boards package installs in `packages/arduino/tools/bossac` under the Arduino data directory. It was tested with `1.9.1-arduino5`. TinyGo runs `bossac`, so put the fork first on your `PATH`. Other builds, such as the Ubuntu package, fail with `No device found`.
+
+Pass `-stack-size=3.25KB` for GATT server connections, outgoing central connections, and LE Secure Connections pairing. Scanning and advertising work with the default 2 KB stack. Every goroutine stack has this size and comes from the heap of about 26 KB, and the adapter starts two or three goroutines of its own. With 4 KB the heap runs out in `examples/pairing-justworks`. LE Secure Connections pairing uses about 2.9 KB of stack.
 
 To build and flash the heart rate example:
 
-	tinygo flash -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/heartrate
+	tinygo flash -target=arduino-uno-r4-wifi -stack-size=3.25KB ./examples/heartrate
 
 To build and flash the Just Works pairing example:
 
-	tinygo flash -target=arduino-uno-r4-wifi -stack-size=4KB ./examples/pairing-justworks
+	tinygo flash -target=arduino-uno-r4-wifi -stack-size=3.25KB ./examples/pairing-justworks
 
 Simultaneous WiFi (`tinygo.org/x/drivers/unor4wifi`) and Bluetooth in the same program is not supported yet, because both drivers share the `UART3` AT link to the ESP32-S3.
 
