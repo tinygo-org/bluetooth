@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ type fakeATBridge struct {
 	readErr     bool
 	writeErr    bool
 	writeDrop   bool
+	noHCI       bool
 	onHCIWrite  func(pkt []byte) []byte
 	interleaved bool
 }
@@ -108,6 +110,10 @@ func (f *fakeATBridge) processLocked() {
 		cmd := string(line)
 
 		switch {
+		case f.noHCI && strings.HasPrefix(cmd, "AT+HCI"):
+			f.cmds = append(f.cmds, cmd)
+			f.rx = append(f.rx, "ERROR\r\n"...)
+
 		case cmd == "AT":
 			f.cmds = append(f.cmds, cmd)
 			if f.probeDrop > 0 {
@@ -185,6 +191,16 @@ func TestATTransportOpenColdBoot(t *testing.T) {
 		if f.cmds[i] != want[i] {
 			t.Fatalf("cmds[%d] = %q, want %q", i, f.cmds[i], want[i])
 		}
+	}
+}
+
+func TestATTransportOpenOldFirmware(t *testing.T) {
+	// Bridge firmware before 0.2.0 answers ERROR to every AT+HCI command.
+	f := &fakeATBridge{noHCI: true}
+	tr := newTestATTransport(f)
+
+	if err := tr.Open(); err != errATNoHCI {
+		t.Fatalf("Open = %v, want %v", err, errATNoHCI)
 	}
 }
 

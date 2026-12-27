@@ -12,6 +12,7 @@ import (
 var (
 	errATError = errors.New("bluetooth: AT bridge returned ERROR")
 	errATParse = errors.New("bluetooth: AT bridge parse error")
+	errATNoHCI = errors.New("bluetooth: AT+HCIBEGIN failed, bridge firmware may be older than 0.2.0")
 )
 
 const (
@@ -138,7 +139,14 @@ func (t *ATTransport) openLocked() error {
 		}
 	}
 
-	return t.execStatus(atCmdBegin, t.beginTimeout)
+	if err := t.execStatus(atCmdBegin, t.beginTimeout); err != nil {
+		// Bridge firmware before 0.2.0 has no HCI commands and answers ERROR.
+		if err == errATError {
+			return errATNoHCI
+		}
+		return err
+	}
+	return nil
 }
 
 func (t *ATTransport) probeAT() error {
