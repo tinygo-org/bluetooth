@@ -83,6 +83,10 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 			continue
 		}
 
+		if !a.scanning {
+			continue
+		}
+
 		adf := AdvertisementFields{}
 		if rep.DataLen > 31 {
 			if debug {
