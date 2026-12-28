@@ -1,4 +1,4 @@
-//go:build hci || ninafw || cyw43439 || espradio
+//go:build hci || ninafw || cyw43439 || espradio || arduino_uno_r4_wifi
 
 package bluetooth
 
